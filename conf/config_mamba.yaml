@@ -1,7 +1,7 @@
 # ==============================================================================
 # Hi-MambaSR: Hierarchical State-Space Refinement for Latent Diffusion SR
 # Fine-Tune Configuration v6 | Aggressive LPIPS Convergence Sprint → 0.190
-# Resuming from epoch 33 checkpoint (best LPIPS=0.2135)
+# Resuming from last checkpoint (detected Epoch 24 in logs)
 # Key changes vs v5:
 #   ↑ LR (8e-6→4e-5) with warm restart for stronger gradient signal
 #   ↑ alfa_perceptual (0.70→1.2) to amplify LPIPS+VGG gradients
@@ -19,7 +19,7 @@ model:
   alfa_perceptual: 0.45         # Reduced to prioritize PSNR recovery and stability
   alfa_adv: 1e-3                
   alfa_color: 0.15               # Minimal: pixel-space L1 fights perceptual quality; keep only for stability
-  load_model: 'models/checkpoints/Hi-MambaSR-epoch=33-val/LPIPS=0.2135.ckpt'
+  load_model: 'models/checkpoints/last-v2.ckpt'
 
 trainer:
   max_epochs: 60                 # Longer cosine cycle: prevents LR dying too fast (was 40)
@@ -34,7 +34,7 @@ trainer:
   devices: 1
   benchmark: true
   optimizer_8bit: true            # 8-bit Adam via bitsandbytes: ~75% optimizer state memory savings
-  resume_from_checkpoint: 'models/checkpoints/Hi-MambaSR-epoch=33-val/LPIPS=0.2135.ckpt'
+  resume_from_checkpoint: 'models/checkpoints/last-v2.ckpt'
   
 dataset:
   name: 'celeb'               
