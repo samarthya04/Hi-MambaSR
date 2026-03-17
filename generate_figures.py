@@ -34,9 +34,20 @@ from pytorch_lightning import seed_everything
 from matplotlib import pyplot as plt
 from matplotlib import gridspec
 import matplotlib
-matplotlib.rcParams['font.family'] = 'sans-serif'
-matplotlib.rcParams['font.sans-serif'] = ['DejaVu Sans', 'Arial', 'Helvetica']
-matplotlib.rcParams['font.size'] = 10
+matplotlib.rcParams['font.family'] = 'serif'
+matplotlib.rcParams['font.serif'] = ['Times New Roman', 'DejaVu Serif', 'Liberation Serif']
+matplotlib.rcParams['font.size'] = 11
+matplotlib.rcParams['axes.linewidth'] = 0.8
+matplotlib.rcParams['grid.alpha'] = 0.3
+matplotlib.rcParams['grid.linestyle'] = '--'
+
+# Professional Color Palette
+CB91_Blue = '#2CBDFE'
+CB91_Green = '#47DBCD'
+CB91_Pink = '#F3A0F2'
+CB91_Purple = '#9D2EC5'
+CB91_Violet = '#661D98'
+CB91_Amber = '#F5B14C'
 
 from scripts.data_loader import train_val_test_loader
 from scripts.model_config import model_selection
@@ -141,30 +152,35 @@ def generate_visual_comparison(model, test_loader, device, num_samples=4):
         for j, img in enumerate(images):
             # Full image row
             ax = axes[i * 2, j] if n > 1 else axes[0, j]
-            ax.imshow(img)
+            ax.imshow(img, interpolation='lanczos')
             ax.axis('off')
             if i == 0:
-                ax.set_title(col_titles[j], fontsize=13, fontweight='bold', pad=10)
+                ax.set_title(col_titles[j], fontsize=12, fontweight='bold', pad=12)
             
             # Draw crop rectangle on full image
-            rect = plt.Rectangle((cx, cy), cw, ch, linewidth=2, edgecolor='red', facecolor='none')
+            rect = plt.Rectangle((cx, cy), cw, ch, linewidth=1.5, edgecolor='#E64A19', facecolor='none', linestyle='--')
             ax.add_patch(rect)
             
             # Cropped zoom row
             ax_crop = axes[i * 2 + 1, j] if n > 1 else axes[1, j]
-            ax_crop.imshow(img[cy:cy+ch, cx:cx+cw])
+            ax_crop.imshow(img[cy:cy+ch, cx:cx+cw], interpolation='nearest')
             ax_crop.axis('off')
-            ax_crop.set_title(f"Zoomed Crop", fontsize=9, color='red') if j == 0 and i == 0 else None
+            
+            # Add border to crops
+            for spine in ax_crop.spines.values():
+                spine.set_visible(True)
+                spine.set_color('#E64A19')
+                spine.set_linewidth(1.0)
         
         # Add metrics annotation
         ax_sr_crop = axes[i * 2 + 1, 1] if n > 1 else axes[1, 1]
-        ax_sr_crop.text(0.02, 0.02, f"PSNR: {psnr:.2f} dB\nSSIM: {ssim:.4f}", 
-                       transform=ax_sr_crop.transAxes, fontsize=8, color='white',
+        ax_sr_crop.text(0.05, 0.05, f"PSNR: {psnr:.2f}\nSSIM: {ssim:.4f}", 
+                       transform=ax_sr_crop.transAxes, fontsize=9, color='white',
                        fontweight='bold', va='bottom',
-                       bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.7))
+                       bbox=dict(boxstyle='round,pad=0.4', facecolor='#1a1a2e', alpha=0.8, edgecolor='none'))
     
-    fig.suptitle("Qualitative Comparison (4× Super-Resolution)", fontsize=15, fontweight='bold', y=1.01)
-    plt.tight_layout()
+    fig.suptitle("Qualitative Visual Comparison (4× Super-Resolution)", fontsize=16, fontweight='bold', y=0.98)
+    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
     save_figure(fig, "fig2_visual_comparison")
 
 
@@ -217,45 +233,21 @@ def generate_training_curves(cfg):
     
     # Define plot configurations
     plot_configs = [
-        {
-            "title": "Generator Loss",
-            "keys": ["train/g_loss"],
-            "ylabel": "Loss",
-            "colors": ["#2196F3"],
-            "labels": ["G Loss"],
-        },
-        {
-            "title": "Validation PSNR",
-            "keys": ["val/PSNR"],
-            "ylabel": "PSNR (dB) ↑",
-            "colors": ["#4CAF50"],
-            "labels": ["PSNR"],
-        },
-        {
-            "title": "Validation LPIPS", 
-            "keys": ["val/LPIPS"],
-            "ylabel": "LPIPS ↓",
-            "colors": ["#FF5722"],
-            "labels": ["LPIPS"],
-        },
-        {
-            "title": "Discriminator Dynamics",
-            "keys": ["train/d_loss", "train/ema_s"],
-            "ylabel": "Value",
-            "colors": ["#9C27B0", "#FF9800"],
-            "labels": ["D Loss", "Noise Step s"],
-        },
+        {"title": "Generator Loss", "keys": ["train/g_loss"], "ylabel": "Loss", "colors": [CB91_Blue], "labels": ["G Loss"]},
+        {"title": "Validation PSNR", "keys": ["val/PSNR"], "ylabel": "PSNR (dB) ↑", "colors": [CB91_Green], "labels": ["PSNR"]},
+        {"title": "Validation LPIPS", "keys": ["val/LPIPS"], "ylabel": "LPIPS ↓", "colors": [CB91_Pink], "labels": ["LPIPS"]},
+        {"title": "Discriminator Dynamics", "keys": ["train/d_loss", "train/ema_s"], "ylabel": "Value", "colors": [CB91_Purple, CB91_Amber], "labels": ["D Loss", "Noise s"]},
     ]
     
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    fig, axes = plt.subplots(2, 2, figsize=(12, 9), dpi=150)
     fig.patch.set_facecolor('white')
     axes = axes.flatten()
     
     for idx, config in enumerate(plot_configs):
         ax = axes[idx]
-        ax.set_facecolor('#FAFAFA')
-        ax.grid(True, alpha=0.3, linestyle='--')
-        ax.set_title(config["title"], fontsize=13, fontweight='bold', pad=10)
+        ax.set_facecolor('#FFFFFF')
+        ax.grid(True, alpha=0.2)
+        ax.set_title(config["title"], fontsize=12, fontweight='bold', pad=12)
         ax.set_xlabel("Step", fontsize=10)
         ax.set_ylabel(config["ylabel"], fontsize=10)
         
@@ -263,7 +255,7 @@ def generate_training_curves(cfg):
             if key in history.columns:
                 data = history[key].dropna()
                 if len(data) > 0:
-                    # Smooth with rolling average for cleaner curves
+                    # Use cleaner curves
                     if len(data) > 50:
                         smoothed = data.rolling(window=max(1, len(data) // 50), min_periods=1).mean()
                         ax.plot(smoothed.index, smoothed.values, color=color, label=f"{label} (smoothed)", 
@@ -356,45 +348,37 @@ def generate_diffusion_trajectory(model, test_loader, device, num_vis_steps=8):
     snapshots.sort(key=lambda x: x[0], reverse=True)
     
     # Build figure: LR | snapshots... | Final SR | HR
-    lr_np = tensor_to_numpy(lr_img)[0]
-    lr_up_np = tensor_to_numpy(
-        F.interpolate(lr_img, size=hr_img.shape[-2:], mode='bicubic', align_corners=False)
-    )[0]
+    lr_up_np = tensor_to_numpy(F.interpolate(lr_img, size=hr_img.shape[-2:], mode='bicubic', align_corners=False))[0]
     hr_np = tensor_to_numpy(hr_img)[0]
     final_np = tensor_to_numpy(final_sr)[0]
     
     n_cols = 2 + len(snapshots) + 1  # LR + snapshots + final + HR
-    fig, axes = plt.subplots(1, n_cols, figsize=(3 * n_cols, 3.5), dpi=150)
+    fig, axes = plt.subplots(1, n_cols, figsize=(2.2 * n_cols, 2.5), dpi=150)
     fig.patch.set_facecolor('white')
     
     # LR Bicubic
-    axes[0].imshow(lr_up_np)
-    axes[0].set_title("LR Bicubic ↑4×", fontsize=9, fontweight='bold')
+    axes[0].imshow(lr_up_np, interpolation='lanczos')
+    axes[0].set_title("LR Input", fontsize=9, fontweight='bold', pad=8)
     axes[0].axis('off')
     
     # Denoising snapshots
     for idx, (t_step, snap_img) in enumerate(snapshots):
-        axes[idx + 1].imshow(snap_img)
+        axes[idx + 1].imshow(snap_img, interpolation='lanczos')
         noise_pct = int(100 * t_step / vis_timesteps)
-        axes[idx + 1].set_title(f"t={t_step} ({noise_pct}%)", fontsize=9)
+        axes[idx + 1].set_title(f"t={t_step}", fontsize=8)
         axes[idx + 1].axis('off')
     
     # Final SR
-    axes[-2].imshow(final_np)
-    axes[-2].set_title("Final SR (t=0)", fontsize=9, fontweight='bold', color='green')
+    axes[-2].imshow(final_np, interpolation='lanczos')
+    axes[-2].set_title("SR (t=0)", fontsize=9, fontweight='bold', color=CB91_Green, pad=8)
     axes[-2].axis('off')
     
     # Ground Truth
-    axes[-1].imshow(hr_np)
-    axes[-1].set_title("Ground Truth", fontsize=9, fontweight='bold', color='blue')
+    axes[-1].imshow(hr_np, interpolation='lanczos')
+    axes[-1].set_title("Ground Truth", fontsize=9, fontweight='bold', color=CB91_Blue, pad=8)
     axes[-1].axis('off')
     
-    # Add directional arrow below
-    fig.text(0.5, -0.02, "← Reverse Diffusion (Denoising) →", ha='center', fontsize=12, 
-             fontweight='bold', color='#555555')
-    
-    fig.suptitle("Latent Diffusion Denoising Trajectory (DDIM, 50 steps)", 
-                 fontsize=14, fontweight='bold', y=1.05)
+    fig.suptitle("Latent Diffusion Denoising Trajectory", fontsize=14, fontweight='bold', y=1.02)
     plt.tight_layout()
     save_figure(fig, "fig8_diffusion_trajectory")
 
@@ -419,9 +403,7 @@ def generate_frequency_analysis(model, test_loader, device):
     with torch.no_grad():
         sr_img = model(lr_img).float()
     
-    lr_up_np = tensor_to_numpy(
-        F.interpolate(lr_img, size=hr_img.shape[-2:], mode='bicubic', align_corners=False)
-    )[0]
+    lr_up_np = tensor_to_numpy(F.interpolate(lr_img, size=hr_img.shape[-2:], mode='bicubic', align_corners=False))[0]
     sr_np = tensor_to_numpy(sr_img)[0]
     hr_np = tensor_to_numpy(hr_img)[0]
     
@@ -431,16 +413,14 @@ def generate_frequency_analysis(model, test_loader, device):
         f = np.fft.fft2(gray)
         fshift = np.fft.fftshift(f)
         magnitude = np.log1p(np.abs(fshift))
-        return magnitude / magnitude.max()  # Normalize to [0, 1]
+        return magnitude / magnitude.max()
     
     def compute_sobel_edges(img_np):
         """Compute Sobel edge magnitude on grayscale."""
         gray = 0.299 * img_np[..., 0] + 0.587 * img_np[..., 1] + 0.114 * img_np[..., 2]
         gray_t = torch.from_numpy(gray).float().unsqueeze(0).unsqueeze(0)
-        
         kx = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32).view(1, 1, 3, 3)
         ky = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32).view(1, 1, 3, 3)
-        
         padded = F.pad(gray_t, (1, 1, 1, 1), mode='reflect')
         gx = F.conv2d(padded, kx)
         gy = F.conv2d(padded, ky)
@@ -450,39 +430,38 @@ def generate_frequency_analysis(model, test_loader, device):
     images = [lr_up_np, sr_np, hr_np]
     titles = ["Bicubic ↑4×", "Hi-MambaSR (Ours)", "Ground Truth"]
     
-    fig = plt.figure(figsize=(15, 12), dpi=150)
+    fig = plt.figure(figsize=(12, 10), dpi=150)
     fig.patch.set_facecolor('white')
-    gs = gridspec.GridSpec(3, 3, hspace=0.35, wspace=0.2)
+    gs = gridspec.GridSpec(3, 3, hspace=0.3, wspace=0.15)
     
     for col, (img, title) in enumerate(zip(images, titles)):
         # Row 1: Original image
         ax1 = fig.add_subplot(gs[0, col])
-        ax1.imshow(img)
-        ax1.set_title(title, fontsize=12, fontweight='bold', pad=8)
+        ax1.imshow(img, interpolation='lanczos')
+        ax1.set_title(title, fontsize=11, fontweight='bold', pad=10)
         ax1.axis('off')
         
         # Row 2: FFT magnitude spectrum
         fft_mag = compute_fft_magnitude(img)
         ax2 = fig.add_subplot(gs[1, col])
-        ax2.imshow(fft_mag, cmap='inferno')
-        ax2.set_title("FFT Magnitude Spectrum", fontsize=10, pad=6)
+        ax2.imshow(fft_mag, cmap='magma')
+        ax2.set_title("FFT Spectrum", fontsize=9, pad=6)
         ax2.axis('off')
         
         # Row 3: Sobel edge map
         edges = compute_sobel_edges(img)
         ax3 = fig.add_subplot(gs[2, col])
-        ax3.imshow(edges, cmap='gray')
-        ax3.set_title("Sobel Edge Map", fontsize=10, pad=6)
+        ax3.imshow(edges, cmap='inferno')
+        ax3.set_title("Edge Map", fontsize=9, pad=6)
         ax3.axis('off')
     
-    # Row labels on the left
-    fig.text(0.02, 0.83, "RGB Image", fontsize=11, rotation=90, va='center', fontweight='bold', color='#333')
-    fig.text(0.02, 0.50, "Frequency\nDomain", fontsize=11, rotation=90, va='center', fontweight='bold', color='#333')
-    fig.text(0.02, 0.17, "Edge\nDetection", fontsize=11, rotation=90, va='center', fontweight='bold', color='#333')
+    # Labels on the left
+    fig.text(0.08, 0.83, "RGB Image", fontsize=10, rotation=90, va='center', fontweight='bold', color='#444')
+    fig.text(0.08, 0.50, "FFT Magnitude", fontsize=10, rotation=90, va='center', fontweight='bold', color='#444')
+    fig.text(0.08, 0.17, "Sobel Edges", fontsize=10, rotation=90, va='center', fontweight='bold', color='#444')
     
-    fig.suptitle("Frequency & Edge Analysis — High-Frequency Detail Recovery", 
-                 fontsize=14, fontweight='bold', y=0.98)
-    plt.tight_layout()
+    fig.suptitle("Frequency & Edge Recovery Analysis", fontsize=15, fontweight='bold', y=0.98)
+    plt.tight_layout(rect=[0.1, 0, 1, 0.95])
     save_figure(fig, "fig9_frequency_analysis")
 
 

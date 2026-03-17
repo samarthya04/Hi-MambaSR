@@ -24,7 +24,7 @@
 | Injection Point | Module | Role |
 |---|---|---|
 | Deepest encoder block | **SwinBlock** (Flash-Attention, windowed shifted self-attention) | Captures precise local high-frequency textures |
-| Mid-block | **HiMambaBottleneck** (bi-directional Mamba SSM + depth-wise conv spatial gate) | Provides linear-complexity global structural coherence |
+| Mid-block | **HiMambaBottleneck** (bi-directional Mamba SSM + parallel spatial gate) | Linear-complexity global structural coherence |
 | Deepest decoder block | **SwinBlock** | Reconstructs fine detail from skip connections |
 
 A **Relativistic Patch-GAN discriminator** with Spectral Normalisation and Instance Normalisation drives adversarial training, while a multi-scale **VGG-19 perceptual loss** (with gradient checkpointing) and a **Sobel edge-aware loss** guide the generator toward natural image manifolds.
@@ -43,7 +43,7 @@ A **pixel-space residual skip** (bicubic up-sample + VAE residual) bypasses auto
 1. **6 GB VRAM-Hardened Training Pipeline**
    - Micro-batch size of 2 with gradient accumulation of 16 (effective batch = 32).
    - **8-bit Adam** (`bitsandbytes.optim.AdamW8bit`) reduces optimizer state memory by ~75%.
-   - Gradient checkpointing in SwinBlock attention, Mamba SSM bottleneck, and the UNet backbone.
+   - Targeted gradient checkpointing in SwinBlocks, Mamba SSM bottleneck, and the UNet backbone.
    - Sequential micro-batch VAE decoding with cached outputs to minimise redundant decode calls.
    - Frozen VAE + LPIPS backbone eliminates gradient storage for ~86M non-trainable parameters.
 
@@ -53,7 +53,7 @@ A **pixel-space residual skip** (bicubic up-sample + VAE residual) bypasses auto
 
 3. **Hybrid Attention–SSM Bottleneck**
    - Swin Transformer blocks at the deepest U-Net level for localised pixel-precise attention.
-   - Bi-directional Mamba selective scan for *O(n)* global context aggregation — fused with a learnable depth-wise convolution spatial gate.
+   - Bi-directional Mamba selective scan for *O(n)* global context — fused with a learnable spatial gating branch.
 
 4. **Small-Batch GAN Stability**
    - Instance Normalisation in the discriminator prevents batch-statistics collapse at batch size 2–4.
@@ -226,17 +226,17 @@ Generates architecture diagrams, bottleneck schematics, and VRAM comparison char
 ```
 Input: [x_t ∣ z_lr] ∈ ℝ^{B×8×H×W}         (noisy latent ∥ LR latent)
   │
-  ├─ Encoder (UNet2DModel down_blocks)
-  │     └── Deepest block wrapped with SwinBlock (Flash-Attention, window 8, shift 4)
-  │
-  ├─ Mid-Block → HiMambaBottleneck
-  │     ├── RMSNorm
-  │     ├── Bi-directional Mamba SSM (d_state=32, d_conv=4)
-  │     ├── Sigmoid-gated DWConv spatial branch
-  │     └── Learnable residual scale (initialised to 0)
-  │
-  └─ Decoder (UNet2DModel up_blocks)
-        └── Deepest block wrapped with SwinBlock
+   ├─ Encoder (UNet2DModel down_blocks)
+   │     └── Deepest block wrapped with SwinBlock (Flash-Attention, window 8, shift 4)
+   │
+   ├─ Mid-Block → HiMambaBottleneck
+   │     ├── RMSNorm
+   │     ├── Bi-directional Mamba SSM (d_state=32, d_conv=4)
+   │     ├── Sigmoid-gated DWConv spatial branch
+   │     └── Learnable residual scale (initialised to 0)
+   │
+   └─ Decoder (UNet2DModel up_blocks)
+         └── Deepest block wrapped with SwinBlock
         
 Output: ε̂ ∈ ℝ^{B×4×H×W}                   (predicted noise)
 ```
@@ -251,11 +251,12 @@ Output: ε̂ ∈ ℝ^{B×4×H×W}                   (predicted noise)
 ### Loss Function
 
 ```
-L_total = L_content  +  α_p · (L_LPIPS + L_VGG)  +  0.05 · L_edge  +  5e-4 · L_lat_reg
+L_total = L_content + α_p · (L_LPIPS + L_VGG) + α_c · L_color + 0.05 · L_edge + 5e-4 · L_lat_reg
 
 L_content     = L1(z_SR, z_HR)                              (latent-space reconstruction)
 L_LPIPS       = LPIPS(SR, HR)                                (direct perceptual similarity)
 L_VGG         = Σ_k w_k · L1(VGG_k(SR), VGG_k(HR))          (k ∈ {conv1_2 … conv5_4})
+L_color       = L1(SR, HR)                                  (pixel-space RGB color fidelity)
 L_edge        = L1(Sobel(SR), Sobel(HR))                     (edge preservation)
 L_lat_reg     = mean(|z_SR|)                                 (soft latent regularisation)
 L_adversarial = BCE(D(SR_s|HR_s), 1-y)                      (logged only, detached from G)

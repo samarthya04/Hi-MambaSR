@@ -1,39 +1,44 @@
 # ==============================================================================
 # Hi-MambaSR: Hierarchical State-Space Refinement for Latent Diffusion SR
-# Fine-Tune Configuration v3 | Color Fidelity Fix + Balanced Perceptual Loss
-# Resuming from epoch 23 checkpoint (LPIPS=0.2237, PSNR=21.26)
-# Key changes: +color loss (RGB L1), reduced alfa_perceptual (0.55→0.40)
+# Fine-Tune Configuration v6 | Aggressive LPIPS Convergence Sprint → 0.190
+# Resuming from epoch 33 checkpoint (best LPIPS=0.2135)
+# Key changes vs v5:
+#   ↑ LR (8e-6→4e-5) with warm restart for stronger gradient signal
+#   ↑ alfa_perceptual (0.70→1.2) to amplify LPIPS+VGG gradients
+#   ↓ alfa_color (0.05→0.02) to reduce pixel-space constraint on perceptual quality
+#   ↑ limit_val_batches (0.25→0.5) for more reliable LPIPS tracking
+#   ↑ max_epochs (40→60) for longer cosine annealing cycle
 # ==============================================================================
 
-mode: 'train' 
+mode: 'train-test' 
 use_perceptual_loss: true 
 
 model:
   name: 'Hi-MambaSR'
-  lr: 2.5e-5                    # Increased for faster convergence to target
-  alfa_perceptual: 0.45         # Reduced to prioritize PSNR recovery and stability
+  lr: 4e-5                        # Warm restart: higher LR to escape stagnation plateau
+  alfa_perceptual: 1.2            # AGGRESSIVE: 1.7x boost from v5 — maximize LPIPS+VGG gradient signal
   alfa_adv: 1e-3                
-  alfa_color: 0.15              # Increased to aggressively anchor color fidelity
-  load_model: null
+  alfa_color: 0.02                # Minimal: pixel-space L1 fights perceptual quality; keep only for stability
+  load_model: 'models/checkpoints/Hi-MambaSR-epoch=33-val/LPIPS=0.2135.ckpt'
 
 trainer:
-  max_epochs: 60               # Extended for fine-tuning convergence
+  max_epochs: 60                 # Longer cosine cycle: prevents LR dying too fast (was 40)
   max_steps: -1
-  check_val_every_n_epoch: 3    # More frequent validation for metric tracking
-  limit_val_batches: 0.25       # 25% of val set for reliable PSNR/SSIM/LPIPS tracking
+  check_val_every_n_epoch: 1     # Every-epoch validation for fine-grained LPIPS tracking
+  limit_val_batches: 0.5         # 50% of val set for more reliable LPIPS estimation (was 25%)
   log_every_n_steps: 10 
   precision: 'bf16-mixed'       
-  accumulate_grad_batches: 16   # Effective batch = 2 × 16 = 32
-  gradient_clip_val: 1.0        # Synced with the Mamba stability fixes in train_model.py
+  accumulate_grad_batches: 16    # Effective batch = 2 × 16 = 32
+  gradient_clip_val: 1.0         # Synced with the Mamba stability fixes in train_model.py
   accelerator: 'gpu' 
   devices: 1
   benchmark: true
-  optimizer_8bit: true           # 8-bit Adam via bitsandbytes: ~75% optimizer state memory savings
-  resume_from_checkpoint: 'models/checkpoints/Hi-MambaSR-PSNR-epoch=23-val/PSNR=21.33.ckpt'
+  optimizer_8bit: true            # 8-bit Adam via bitsandbytes: ~75% optimizer state memory savings
+  resume_from_checkpoint: 'models/checkpoints/Hi-MambaSR-epoch=33-val/LPIPS=0.2135.ckpt'
   
 dataset:
   name: 'celeb'               
-  batch_size: 2                # Physical micro-batch; effective batch = 2 × 16 accumulation = 32
+  batch_size: 2                 # Physical micro-batch; effective batch = 2 × 16 accumulation = 32
   resize: true
   scale: 4                     
 
@@ -47,7 +52,7 @@ evaluation:
 checkpoint:
   monitor: 'val/LPIPS'        
   dirpath: 'models/checkpoints/' 
-  save_top_k: 3               # Keep top 3 for post-hoc analysis
+  save_top_k: 5                # Keep top 5 for post-hoc analysis (was 3)
   mode: 'min'
   save_last: true              
   filename: 'Hi-MambaSR-{epoch:02d}-{val/LPIPS:.4f}'
@@ -65,7 +70,7 @@ diffusion:
   timesteps: 500              
   beta_type: 'cosine'          
   posterior_type: 'ddpm' 
-  validation_timesteps: 50     # Increased from 25 for better inference quality
+  validation_timesteps: 50      # Higher quality inference for accurate metric tracking
   validation_posterior_type: 'ddim'
 
 discriminator:

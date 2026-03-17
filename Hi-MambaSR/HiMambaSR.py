@@ -267,18 +267,19 @@ class HiMambaSR(pl.LightningModule):
             prediction = self.discriminator(torch.cat([first, second], dim=1))
             l_adv = self.adversarial_loss(prediction, 1.0 - y.float())
 
-        # Composite Loss
-        # l_content: latent-space L1 reconstruction (gradient ✓)
-        # l_lpips: direct perceptual similarity (gradient ✓)
+        # Composite Loss (v6: rebalanced for LPIPS convergence)
+        # l_content: latent-space L1 reconstruction — scaled DOWN to 0.5
+        #            (pixel-perfect latent reconstruction fights perceptual quality)
+        # l_lpips: direct perceptual similarity (gradient ✓) — PRIMARY driver via alfa_perceptual
         # l_vgg: multi-scale VGG feature matching (gradient ✓)
         # l_color: pixel-space RGB L1 for color fidelity (gradient ✓)
         # l_adv: adversarial realism (logged only, no gradient to generator)
-        # l_edge: Sobel edge preservation (gradient ✓)
+        # l_edge: Sobel edge preservation — scaled DOWN to 0.03
         # l_lat_reg: soft latent magnitude regularization (gradient ✓)
-        g_loss = l_content \
+        g_loss = (0.5 * l_content) \
                  + (self.hparams.alfa_perceptual * (l_lpips + l_vgg)) \
                  + (self.alfa_color * l_color) \
-                 + (0.05 * l_edge) \
+                 + (0.03 * l_edge) \
                  + (5e-4 * l_lat_reg)
         
         # Scale loss by accumulation count for correct gradient magnitude

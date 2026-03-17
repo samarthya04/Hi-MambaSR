@@ -37,9 +37,10 @@ Dictates the architecture instantiation and gradient loss scaling.
 | Parameter | Type | Description |
 |-----------|---|-------------|
 | `name` | `str` | Model variant. <br/> `Hi-MambaSR`: Primary Swin/Mamba hybrid framework.<br/> `SupResDiffGAN_without_adv`: Ablation model (no discriminator hook).<br/> `SupResDiffGAN_simple_gan`: Sub-variant for baseline comparison. |
-| `lr` | `float` | Base learning rate for optimizer. Peak LR during linear warmup. Default: `2e-5`. |
-| `alfa_perceptual` | `float` | Scale factor for VGG/LPIPS perceptual loss. Default: `0.08`. |
+| `lr` | `float` | Base learning rate for optimizer. Default: `2.5e-5`. |
+| `alfa_perceptual` | `float` | Scale factor for VGG/LPIPS perceptual loss. Default: `0.45`. |
 | `alfa_adv` | `float` | Scale factor for Relativistic PatchGAN adversarial loss. Default `1e-3`. |
+| `alfa_color` | `float` | Scale factor for pixel-space RGB L1 color fidelity loss. Default `0.15`. |
 | `load_model` | `str` | Path to restore weights. Can load both Lightning `.ckpt` dictionaries and clean `.pth` weight serializations. |
 
 ---
@@ -50,7 +51,7 @@ Hardware, throughput, and memory optimization configurations passed to `pytorch_
 
 | Parameter | Type | Description |
 |-----------|---|-------------|
-| `max_epochs` | `int` | Maximum sweeps over the training dataset. Default: `100`. |
+| `max_epochs` | `int` | Maximum sweeps over the training dataset. Default: `40`. |
 | `precision` | `str` | Calculation precision. `bf16-mixed` is required for VRAM savings without `fp16` gradient explosion/NaNs common to VAE latent gradients. |
 | `accumulate_grad_batches` | `int` | Number of micro-batches to compute before an optimizer step. For `batch_size=2` and `accumulate_grad_batches=16`, the effective batch size is 32. Default: `16`. |
 | `gradient_clip_val` | `float` | Maximum Global Gradient Norm. Set to `1.0` to prevent the Mamba Selective Scan from exploding on high frequency gradients. |
@@ -99,7 +100,7 @@ Sets the structural capacity profiles of internal networks. Defaults are tuned h
 | `timesteps` | `int` | Total base chain length. Default: `500`. Reduced from 1000 for faster training with minimal quality impact. |
 | `beta_type` | `str` | Schedule algorithm. `cosine` prevents abrupt SNR destruction at the tail of the diffusion chain compared to `linear`. |
 | `posterior_type` | `str` | Training posterior. `ddpm` (stochastic) for maximum diversity during training. |
-| `validation_timesteps` | `int` | The evaluation subsampling target. Default: `25`. |
+| `validation_timesteps` | `int` | The evaluation subsampling target. Default: `50`. |
 | `validation_posterior_type` | `str` | Default evaluation solver, usually `ddim` for determinism and speed. |
 
 #### **Discriminator (`discriminator`)**
