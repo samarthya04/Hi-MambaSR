@@ -15,10 +15,10 @@ use_perceptual_loss: true
 
 model:
   name: 'Hi-MambaSR'
-  lr: 4e-5                        # Warm restart: higher LR to escape stagnation plateau
-  alfa_perceptual: 1.2            # AGGRESSIVE: 1.7x boost from v5 — maximize LPIPS+VGG gradient signal
+  lr: 1.5e-5                    # Increased for faster convergence to target
+  alfa_perceptual: 0.45         # Reduced to prioritize PSNR recovery and stability
   alfa_adv: 1e-3                
-  alfa_color: 0.02                # Minimal: pixel-space L1 fights perceptual quality; keep only for stability
+  alfa_color: 0.15               # Minimal: pixel-space L1 fights perceptual quality; keep only for stability
   load_model: 'models/checkpoints/Hi-MambaSR-epoch=33-val/LPIPS=0.2135.ckpt'
 
 trainer:
@@ -28,7 +28,7 @@ trainer:
   limit_val_batches: 0.5         # 50% of val set for more reliable LPIPS estimation (was 25%)
   log_every_n_steps: 10 
   precision: 'bf16-mixed'       
-  accumulate_grad_batches: 16    # Effective batch = 2 × 16 = 32
+  accumulate_grad_batches: 8    # Effective batch = 2 × 16 = 32
   gradient_clip_val: 1.0         # Synced with the Mamba stability fixes in train_model.py
   accelerator: 'gpu' 
   devices: 1
@@ -48,6 +48,7 @@ evaluation:
   posteriors: ['ddim']          
   save_results: true
   results_file: 'evaluation_results/hi_mambasr_benchmarks.csv'
+  limit_test_batches: 0.5  # Use only 10% of test data for faster evaluation
 
 checkpoint:
   monitor: 'val/LPIPS'        

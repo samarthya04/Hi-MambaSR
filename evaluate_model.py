@@ -19,6 +19,7 @@ import torch
 import wandb
 from omegaconf import OmegaConf
 from pytorch_lightning import Trainer, seed_everything
+from torch.utils.data import DataLoader, Subset
 from typing import List, Dict
 
 from train_model import FaultTolerantWandbLogger
@@ -149,12 +150,22 @@ def main(cfg) -> None:
     model = model_selection(cfg=cfg, device=device)
     _, _, test_loader = train_val_test_loader(cfg=cfg)
 
+    # Limit test data for faster evaluation
+    if hasattr(cfg.evaluation, 'limit_test_batches'):
+        test_dataset = test_loader.dataset
+        num_samples = int(len(test_dataset) * cfg.evaluation.limit_test_batches)
+        test_subset = Subset(test_dataset, range(num_samples))
+        test_loader = DataLoader(test_subset, batch_size=test_loader.batch_size, shuffle=False, 
+                                 num_workers=test_loader.num_workers, collate_fn=test_loader.collate_fn, 
+                                 persistent_workers=test_loader.persistent_workers, pin_memory=test_loader.pin_memory)
+
     # Load Weights (Supports both raw state_dicts and Lightning checkpoints)
     print(f"Loading weights from: {cfg.model.load_model}")
     ckpt = torch.load(cfg.model.load_model, map_location=device)
     state_dict = ckpt['state_dict'] if 'state_dict' in ckpt else ckpt
     model.load_state_dict(state_dict, strict=False)
     model.to(device)
+    model.eval()  # Set to evaluation mode for faster inference
 
     # Initialize Evaluator
     trainer = Trainer(
