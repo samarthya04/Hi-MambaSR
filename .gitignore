@@ -19,14 +19,16 @@ env/
 *.swp
 *.swo
 *~
+test_*.py
 
 # Training artifacts (large files — do NOT commit)
 models/
-models/checkpoints/
 logs/
 wandb/
 outputs/
 evaluation_results/
+training.log
+training_output.log
 
 # Data (too large for git)
 data/
@@ -39,5 +41,4 @@ Thumbs.db
 .ipynb_checkpoints/
 
 # Hydra outputs
-outputs/
 multirun/

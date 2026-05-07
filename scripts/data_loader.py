@@ -36,7 +36,7 @@ class ResizeByScale:
 class PairedImagesDataset(Dataset):
     """Memory-mapped ready dataset for paired Super-Resolution images."""
     def __init__(self, lr_dir: Path, hr_dir: Path, transform_hr=None, transform_lr=None):
-        self.lr_dir, self.hr_dir = lr_dir.resolve(), hr_dir.resolve()
+        self.lr_dir, self.hr_dir = lr_dir, hr_dir
         self.transform_hr, self.transform_lr = transform_hr, transform_lr
         
         # Performance: Pre-filter file list to avoid filesystem thrashing
@@ -76,6 +76,52 @@ class PairedImagesDataset(Dataset):
         # If all retries fail, raise to prevent infinite loops
         raise RuntimeError(f"Failed to load any valid image near index {idx}")
 
+class ResumableDataLoader(DataLoader):
+    """
+    DataLoader wrapper that supports state_dict for mid-epoch resumption.
+    Fast-forwards the batch_sampler so workers do not needlessly fetch data.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._sampler_state = {"batches_yielded": 0, "resume_yielded": 0}
+        
+        original_sampler = self.batch_sampler
+        
+        class WrappedBatchSampler:
+            def __init__(self, sampler, state):
+                self.sampler = sampler
+                self.state = state
+                
+            def __iter__(self):
+                iterator = iter(self.sampler)
+                for _ in range(self.state["resume_yielded"]):
+                    try:
+                        next(iterator)
+                    except StopIteration:
+                        break
+                yield from iterator
+                
+            def __len__(self):
+                return len(self.sampler)
+                
+        # Bypass DataLoader's __setattr__ check
+        object.__setattr__(self, 'batch_sampler', WrappedBatchSampler(original_sampler, self._sampler_state))
+
+    def __iter__(self):
+        self._sampler_state["batches_yielded"] = self._sampler_state.get("resume_yielded", 0)
+        iterator = super().__iter__()
+        for batch in iterator:
+            self._sampler_state["batches_yielded"] += 1
+            yield batch
+        self._sampler_state["resume_yielded"] = 0
+
+    def state_dict(self):
+        return {"batches_yielded": self._sampler_state.get("batches_yielded", 0)}
+
+    def load_state_dict(self, state_dict):
+        if state_dict is not None and "batches_yielded" in state_dict:
+            self._sampler_state["resume_yielded"] = state_dict["batches_yielded"]
+
 class PairedImagesDataModule(pl.LightningDataModule):
     """
     Lightning DataModule optimized for GPU throughput.
@@ -84,7 +130,7 @@ class PairedImagesDataModule(pl.LightningDataModule):
     def __init__(self, cfg, lr_dir: Path, hr_dir: Path, batch_size: int = 32, scale: int = None):
         super().__init__()
         self.cfg = cfg
-        self.lr_dir, self.hr_dir = lr_dir.resolve(), hr_dir.resolve()
+        self.lr_dir, self.hr_dir = lr_dir, hr_dir
         self.batch_size = batch_size
         self.scale = scale if scale is not None else self.cfg.dataset.scale
 
@@ -105,48 +151,27 @@ class PairedImagesDataModule(pl.LightningDataModule):
 
     def setup(self, stage=None):
         """Prepares train, val, and test splits with path safety."""
-        scale_str = f"X{self.scale}"
-    
-        if stage == "train_test":
-            # logic for DIV2K / RealSR (uses 'test' as 'val')
-            self.paired_images_train = PairedImagesDataset(
-                self.lr_dir / "train" / scale_str / "LR", 
-                self.hr_dir / "train" / scale_str / "HR", 
-                self.transform_hr, self.transform_lr
-            )
-            self.paired_images_val = PairedImagesDataset(
-                self.lr_dir / "test" / scale_str / "LR", 
-                self.hr_dir / "test" / scale_str / "HR", 
-                self.transform_hr, self.transform_lr
-            )
-            self.paired_images_test = self.paired_images_val
-    
+        if stage == "fit" or stage is None:
+            self.paired_images_train = PairedImagesDataset(self.lr_dir / "train", self.hr_dir / "train", self.transform_hr, self.transform_lr)
+            self.paired_images_val = PairedImagesDataset(self.lr_dir / "val", self.hr_dir / "val", self.transform_hr, self.transform_lr)
+        
         elif stage == "train_val_test":
-            # logic for CelebA / ImageNet (uses true 'val' split)
-            self.paired_images_train = PairedImagesDataset(
-                self.lr_dir / "train" / scale_str / "LR", 
-                self.hr_dir / "train" / scale_str / "HR", 
-                self.transform_hr, self.transform_lr
-            )
-            self.paired_images_val = PairedImagesDataset(
-                self.lr_dir / "val" / scale_str / "LR", 
-                self.hr_dir / "val" / scale_str / "HR", 
-                self.transform_hr, self.transform_lr
-            )
-            self.paired_images_test = PairedImagesDataset(
-                self.lr_dir / "test" / scale_str / "LR", 
-                self.hr_dir / "test" / scale_str / "HR", 
-                self.transform_hr, self.transform_lr
-            )
-    
+            for s in ["train", "val", "test"]:
+                path_lr = Path(str(self.lr_dir).replace("|train_val_test|", s))
+                path_hr = Path(str(self.hr_dir).replace("|train_val_test|", s))
+                if not path_lr.is_dir() or not path_hr.is_dir():
+                    log.warning(f"Split '{s}' not found at {path_lr} / {path_hr} — skipping.")
+                    continue
+                setattr(self, f"paired_images_{s}", PairedImagesDataset(path_lr, path_hr, self.transform_hr, self.transform_lr))
+                
         elif stage == "only_test":
-            self.paired_images_test = PairedImagesDataset(
-                self.lr_dir, self.hr_dir, self.transform_hr, self.transform_lr
-            )
+            if not Path(self.lr_dir).is_dir() or not Path(self.hr_dir).is_dir():
+                raise FileNotFoundError(f"Test data not found: LR={self.lr_dir}, HR={self.hr_dir}")
+            self.paired_images_test = PairedImagesDataset(self.lr_dir, self.hr_dir, self.transform_hr, self.transform_lr)
 
     def train_dataloader(self):
         """Optimized for non-blocking GPU data transfer."""
-        return DataLoader(
+        return ResumableDataLoader(
             self.paired_images_train,
             batch_size=self.batch_size,
             shuffle=True,
@@ -190,23 +215,36 @@ class PairedImagesDataModule(pl.LightningDataModule):
         min_w_lr = min(img.size(2) for img, _ in batch) // k * k
         min_h_hr = min(img.size(1) for _, img in batch) // k * k
         min_w_hr = min(img.size(2) for _, img in batch) // k * k
-
         lr_list, hr_list, orig_sizes = [], [], []
         for img_lr, img_hr in batch:
             h_lr, w_lr = img_lr.shape[1], img_lr.shape[2]
             h_hr, w_hr = img_hr.shape[1], img_hr.shape[2]
             
-            # Use proportional crop positions so LR and HR patches are spatially aligned
+            # Guard: ensure images are at least k in width/height.
+            # If an image is too small, upscale it to at least k before slicing.
+            if h_lr < k or w_lr < k:
+                new_h = max(h_lr, k)
+                new_w = max(w_lr, k)
+                img_lr = F.interpolate(img_lr.unsqueeze(0), size=(new_h, new_w), mode='bicubic', align_corners=False).squeeze(0)
+                h_lr, w_lr = img_lr.shape[1], img_lr.shape[2]
+            
+            if h_hr < k * self.scale or w_hr < k * self.scale:
+                new_h = max(h_hr, k * self.scale)
+                new_w = max(w_hr, k * self.scale)
+                img_hr = F.interpolate(img_hr.unsqueeze(0), size=(new_h, new_w), mode='bicubic', align_corners=False).squeeze(0)
+                h_hr, w_hr = img_hr.shape[1], img_hr.shape[2]
+
+            # Recalculate crop bounds after potential resizing
             ry = np.random.rand()
             rx = np.random.rand()
             
-            y_lr = int(ry * (h_lr - min_h_lr))
-            x_lr = int(rx * (w_lr - min_w_lr))
-            y_hr = int(ry * (h_hr - min_h_hr))
-            x_hr = int(rx * (w_hr - min_w_hr))
+            y_lr = int(ry * (h_lr - k))
+            x_lr = int(rx * (w_lr - k))
+            y_hr = int(ry * (h_hr - k * self.scale))
+            x_hr = int(rx * (w_hr - k * self.scale))
             
-            lr_list.append(img_lr[:, y_lr : y_lr + min_h_lr, x_lr : x_lr + min_w_lr])
-            hr_list.append(img_hr[:, y_hr : y_hr + min_h_hr, x_hr : x_hr + min_w_hr])
+            lr_list.append(img_lr[:, y_lr : y_lr + k, x_lr : x_lr + k])
+            hr_list.append(img_hr[:, y_hr : y_hr + k * self.scale, x_hr : x_hr + k * self.scale])
             orig_sizes.append((w_lr, h_lr))
 
         return {
@@ -217,7 +255,7 @@ class PairedImagesDataModule(pl.LightningDataModule):
 
     def collate_padding_fn(self, batch):
         """Zero-pads images for validation/inference to preserve exact aspect ratios."""
-        k = 64
+        k = 96
         max_h = math.ceil(max(img.size(1) for img, _ in batch) / k) * k
         max_w = math.ceil(max(img.size(2) for img, _ in batch) / k) * k
         
@@ -227,7 +265,7 @@ class PairedImagesDataModule(pl.LightningDataModule):
             
             # Use F.pad for faster tensor operations
             lr_list.append(F.pad(img_lr, (0, pad_w, 0, pad_h)))
-            hr_list.append(F.pad(img_hr, (0, pad_w, 0, pad_h)))
+            hr_list.append(F.pad(img_hr, (0, pad_w * self.scale, 0, pad_h * self.scale)))
             p_lr.append((img_lr.size(2), img_lr.size(1)))
             p_hr.append((img_hr.size(2), img_hr.size(1)))
 
@@ -241,22 +279,32 @@ class PairedImagesDataModule(pl.LightningDataModule):
 def train_val_test_loader(cfg):
     """Factory for loading dataset paths from YAML."""
     name, scale = cfg.dataset.name, cfg.dataset.scale
-    
-    # Root directory for the dataset
-    base_dir = Path(f"data/{name}")
-    
-    if name in ["div2k", "realsr_canon", "realsr_nikon"]:
-        # These datasets use 'train' and 'test' folders
-        dm = PairedImagesDataModule(cfg, base_dir, base_dir, cfg.dataset.batch_size)
+    normalized_name = str(name).lower()
+
+    benchmark_aliases = {
+        "set5": "Set5",
+        "set14": "Set14",
+        "bsd100": "BSD100",
+        "b100": "BSD100",
+        "urban100": "Urban100",
+        "manga109": "Manga109",
+    }
+
+    if normalized_name in ["div2k", "df2k", "realsr_canon", "realsr_nikon"]:
+        dataset_dir = "DF2K" if normalized_name == "df2k" else name
+        hr_dir = Path(f"data/{dataset_dir}/|train_test|/X{scale}/HR")
+        lr_dir = Path(f"data/{dataset_dir}/|train_test|/X{scale}/LR")
+        dm = PairedImagesDataModule(cfg, lr_dir, hr_dir, cfg.dataset.batch_size)
         dm.setup(stage="train_test")
-    elif name in ["celeb", "imagenet"]:
-        # These use 'train', 'val', and 'test' folders
-        dm = PairedImagesDataModule(cfg, base_dir, base_dir, cfg.dataset.batch_size)
-        dm.setup(stage="train_val_test")
-    elif name in ["Set14", "urban100"]:
-        # Benchmark sets (Test only)
-        hr_dir = base_dir / f"X{scale}/HR"
-        lr_dir = base_dir / f"X{scale}/LR"
+    elif normalized_name in ["celeb", "imagenet"]:
+        hr_dir = Path(f"data/{name}/|train_val_test|/X{scale}/HR")
+        lr_dir = Path(f"data/{name}/|train_val_test|/X{scale}/LR")
+        dm = PairedImagesDataModule(cfg, lr_dir, hr_dir, cfg.dataset.batch_size)
+        dm.setup("train_val_test")
+    elif normalized_name in benchmark_aliases:
+        benchmark_name = benchmark_aliases[normalized_name]
+        hr_dir = Path(f"data/{benchmark_name}/X{scale}/HR")
+        lr_dir = Path(f"data/{benchmark_name}/X{scale}/LR")
         dm = PairedImagesDataModule(cfg, lr_dir, hr_dir, cfg.dataset.batch_size)
         dm.setup("only_test")
         return None, None, dm.test_dataloader()

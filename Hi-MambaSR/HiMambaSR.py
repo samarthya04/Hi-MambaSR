@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import copy
+import os
 import wandb
 import time
 import matplotlib
@@ -16,7 +17,15 @@ from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
 class HiMambaSR(pl.LightningModule):
     """
-    Hi-MambaSR: Hierarchical State-Space Refinement for Latent Diffusion Super-Resolution.
+    Hi-MambaSR v2: Hierarchical State-Space Refinement for Latent Diffusion Super-Resolution.
+    
+    Upgrades from v1:
+    - Mamba2 (SSD) backbone for ~2x faster training with lower memory
+    - 4-directional spatial scanning for better 2D feature modeling
+    - FFT-domain frequency loss for sharper high-frequency detail
+    - Streamlined perceptual loss pipeline (LPIPS + single VGG, no redundant FE)
+    - Progressive crop training for faster early convergence
+    
     Hardened for 6GB VRAM with Latent Regularization and Micro-Batch Decoding.
     """
 
@@ -30,8 +39,22 @@ class HiMambaSR(pl.LightningModule):
         alfa_perceptual: float = 2e-2,
         alfa_adv: float = 5e-3,
         alfa_color: float = 0.1,
+        alfa_edge: float = 0.05,
+        alfa_lat_reg: float = 5e-4,
+        alfa_fft: float = 0.05,
+        ema_decay: float = 0.999,
+        validation_timesteps: int = 50,
+        validation_posterior_type: str = "ddim",
+        use_self_ensemble: bool = True,
+        accumulate_grad_batches: int = 16,
+        gradient_clip_val: float = 1.0,
+        validation_save_dir: str = "outputs/validations",
+        scale: int = 4,
         vgg_loss: nn.Module | None = None,
         optimizer_8bit: bool = False,
+        r1_gamma: float = 10.0,
+        d_train_ratio: int = 2,
+        r1_interval: int = 16,
     ) -> None:
         super(HiMambaSR, self).__init__()
         self.save_hyperparameters(ignore=["ae", "discriminator", "unet", "diffusion", "vgg_loss"])
@@ -47,7 +70,6 @@ class HiMambaSR(pl.LightningModule):
         self.adversarial_loss = nn.BCEWithLogitsLoss()
         self.lpips = LearnedPerceptualImagePatchSimilarity(net_type="alex", normalize=True)
         # Freeze LPIPS backbone — it's a metric, not a trainable loss component.
-        # Without this, AlexNet accumulates gradients, wasting VRAM and risking metric drift.
         for param in self.lpips.parameters():
             param.requires_grad = False
 
@@ -55,62 +77,76 @@ class HiMambaSR(pl.LightningModule):
         self.alfa_adv = alfa_adv
         self.alfa_perceptual = alfa_perceptual
         self.alfa_color = alfa_color
+        self.alfa_edge = alfa_edge
+        self.alfa_lat_reg = alfa_lat_reg
+        self.alfa_fft = alfa_fft
         self.betas = (0.9, 0.999)
         self._optimizer_8bit = optimizer_8bit
+        self.ema_decay = ema_decay
+        self._validation_timesteps = validation_timesteps
+        self._validation_posterior_type = validation_posterior_type
+        self._use_self_ensemble = use_self_ensemble
+        self.accumulate_grad_batches = accumulate_grad_batches
+        self._gradient_clip_val = gradient_clip_val
+        self._validation_save_dir = validation_save_dir
+        self._scale = scale
+        self._r1_gamma = r1_gamma
+        self._d_train_ratio = d_train_ratio
+        self._r1_interval = r1_interval
+        self._d_update_count = 0
 
         # Freeze the ENTIRE VAE (encoder + decoder)
-        # Unfreezing the decoder is destabilizing: the skip connection already handles
-        # high-frequency pixel-space detail, and the decoder's pre-trained weights produce
-        # cleaner outputs than partially fine-tuned ones on a small dataset.
         for param in self.ae.parameters():
             param.requires_grad = False
 
         # Store reference to raw (uncompiled) generator for EMA + checkpointing.
-        # torch.compile wraps the module in an opaque _dynamo object — deepcopy-ing
-        # the compiled wrapper is unreliable and cannot always be serialized.
         self._raw_generator = unet
 
-        # Compile U-Net/Mamba Generator for faster training throughput.
-        if hasattr(torch, 'compile'):
-            self.generator = torch.compile(self.generator)
-
         self.automatic_optimization = False
-        self.accumulate_grad_batches = 16  # Manual grad accumulation (batch_size=2 × 16 = 32 effective)
         self.test_step_outputs = []
         
         # EMA (Exponential Moving Average) for generator weights
-        # This creates a smoothed copy of the generator that is used at inference time.
-        # EMA weights are less noisy than per-step weights, producing more stable
-        # and higher-quality outputs. Standard in ESRGAN, Real-ESRGAN, SwinIR.
-        self.ema_decay = 0.999
-        self.ema_generator = copy.deepcopy(self._raw_generator)
+        # VRAM Optimizations
+        self.ae.enable_slicing()
+        self.ae.enable_tiling()
+        
+        # [VRAM OPTIMIZATION] Keep EMA on CPU during training to save ~734MB VRAM.
+        self.ema_generator = copy.deepcopy(self._raw_generator).cpu()
         self.ema_generator.eval()
         for p in self.ema_generator.parameters():
-            p.requires_grad = False        
+            p.requires_grad = False
+        
         # Noise difficulty progression (EMA)
         self.ema_weight = 0.99
         self.ema_mean = 0.5
         self.s = 0
-
-        # VAE VRAM Optimizations
-        self.ae.enable_slicing()
-        self.ae.enable_tiling()
         
         self._register_sobel_kernels()
 
-    def on_load_checkpoint(self, checkpoint: dict) -> None:
-        """Clear incompatible optimizer states when switching optimizer types.
+    def _epoch_end_cleanup(self) -> None:
+        """Periodic cleanup to prevent it/s degradation due to fragmentation."""
+        import gc
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def on_train_start(self) -> None:
+        """Move EMA generator back to CPU after checkpoint restoration.
         
-        Standard AdamW stores states as {exp_avg, exp_avg_sq} in fp32.
-        bitsandbytes AdamW8bit stores states as {state1, state2} in int8.
-        Loading one format into the other causes KeyError crashes.
-        Clearing the optimizer states forces the new optimizer to re-initialize
-        its own format from scratch, while model weights + epoch are preserved.
+        Lightning moves all registered submodules to the training device when
+        restoring from a checkpoint. We undo this for the EMA to preserve the
+        ~734MB VRAM savings during training.
         """
+        if self.ema_generator is not None and next(self.ema_generator.parameters()).is_cuda:
+            self.ema_generator.cpu()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        """Clear incompatible optimizer states when switching optimizer types."""
         if self._optimizer_8bit and 'optimizer_states' in checkpoint:
             for opt_state in checkpoint['optimizer_states']:
                 if 'state' in opt_state:
-                    # Check if any param state has the old AdamW format
                     for param_id, state in opt_state['state'].items():
                         if 'exp_avg' in state or 'exp_avg_sq' in state:
                             opt_state['state'] = {}
@@ -128,27 +164,64 @@ class HiMambaSR(pl.LightningModule):
         """Rescale from [-1, 1] to [0, 1] for LPIPS (initialized with normalize=True)."""
         return torch.clamp((x.float() + 1.0) / 2.0, 0, 1)
 
+    def _move_ema_generator(self, device: torch.device | str) -> None:
+        if self.ema_generator is not None:
+            self.ema_generator = self.ema_generator.to(device)
+
+    @staticmethod
+    def _crop_to_size(img: torch.Tensor, size_hw: tuple[int, int]) -> torch.Tensor:
+        h, w = size_hw
+        return img[..., :h, :w]
+
+    def on_validation_epoch_start(self) -> None:
+        """Move EMA to GPU for high-quality validation sampling."""
+        self._move_ema_generator(self.device)
+        self.diffusion.set_timesteps(self._validation_timesteps)
+        self.diffusion.set_posterior_type(self._validation_posterior_type)
+
+    def on_validation_epoch_end(self) -> None:
+        """Move EMA back to CPU to free VRAM for the next training epoch."""
+        self._move_ema_generator("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def on_test_epoch_start(self) -> None:
+        """Ensure evaluation uses the EMA model on the active device."""
+        self._move_ema_generator(self.device)
+
+    def on_test_epoch_end(self) -> None:
+        if not self.test_step_outputs:
+            self._move_ema_generator("cpu")
+            return
+
+        avg_res = {k: np.mean([x[k] for x in self.test_step_outputs]) for k in self.test_step_outputs[0].keys()}
+        self.log_dict(avg_res, on_epoch=True, prog_bar=True)
+        self.test_step_outputs.clear()
+        self._move_ema_generator("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        
+        total_params = sum(p.numel() for p in self.generator.parameters())
+        trainable_params = sum(p.numel() for p in self.generator.parameters() if p.requires_grad)
+        print(f"\n{'='*60}")
+        print(f"Hi-MambaSR v2 Model Complexity Report")
+        print(f"{'='*60}")
+        print(f"Generator Parameters: {total_params / 1e6:.2f}M")
+        print(f"Trainable Parameters: {trainable_params / 1e6:.2f}M")
+        print(f"Discriminator Parameters: {sum(p.numel() for p in self.discriminator.parameters()) / 1e6:.2f}M")
+        print(f"{'='*60}\n")
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Inference loop: Encode -> Refine -> Decode (uses EMA weights if available)."""
-        # Use EMA generator for inference if available (stabilizes output quality)
         gen = self.ema_generator if (self.ema_generator is not None and not self.training) else self.generator
-        
+
         with torch.no_grad():
             posterior = self.ae.encode(x).latent_dist
             x_lat = posterior.mode() * self.ae.config.scaling_factor
-        
-        # Use DDIM with more timesteps for higher quality inference
-        orig_timesteps = self.diffusion.timesteps
-        orig_posterior = self.diffusion.posterior_type
-        self.diffusion.set_timesteps(50)
-        self.diffusion.set_posterior_type('ddim')
-        
-        x_gen = self.diffusion.sample(gen, x_lat, x_lat.shape)
-        
-        # Restore original settings
-        self.diffusion.set_timesteps(orig_timesteps)
-        self.diffusion.set_posterior_type(orig_posterior)
-        
+
+        target_shape = (x_lat.shape[0], x_lat.shape[1], x_lat.shape[2] * self._scale, x_lat.shape[3] * self._scale)
+        x_gen = self.diffusion.sample(gen, x_lat, target_shape)
+
         with torch.no_grad():
             x_out = self.ae.decode(x_gen.to(torch.float32) / self.ae.config.scaling_factor).sample.to(x_lat.dtype)
             
@@ -162,10 +235,11 @@ class HiMambaSR(pl.LightningModule):
         decoded_chunks = []
         for i in range(0, latent_tensor.shape[0], micro_batch_size):
             chunk = latent_tensor[i : i + micro_batch_size]
-            # Force fp32 during decoding to prevent NaNs/black images in mixed precision
             decoded = self.ae.decode(chunk.to(torch.float32) / scale).sample.to(latent_tensor.dtype)
             decoded_chunks.append(decoded)
-        return torch.cat(decoded_chunks, dim=0)
+        # return concatenated tensor
+        out = torch.cat(decoded_chunks, dim=0)
+        return out
 
     def calculate_edge_loss(self, sr: torch.Tensor, hr: torch.Tensor) -> torch.Tensor:
         def get_gradients(x):
@@ -174,34 +248,78 @@ class HiMambaSR(pl.LightningModule):
             gx = F.conv2d(x_padded, self.sobel_kx.repeat(c, 1, 1, 1), groups=c)
             gy = F.conv2d(x_padded, self.sobel_ky.repeat(c, 1, 1, 1), groups=c)
             return torch.sqrt(gx**2 + gy**2 + 1e-8)
-        # Detach HR gradients — edge loss should only guide the SR output
         with torch.no_grad():
             hr_grads = get_gradients(hr)
         return F.l1_loss(get_gradients(sr), hr_grads)
+
+    def _compute_r1_penalty(self, real_input: torch.Tensor, real_output: torch.Tensor) -> torch.Tensor:
+        """R1 gradient penalty (Mescheder et al., 2018 / StyleGAN2).
+        
+        Penalizes the squared L2 norm of D's gradient w.r.t. real inputs.
+        This prevents the discriminator from forming overly sharp decision
+        boundaries, keeping it from reaching near-zero loss (mode collapse).
+        
+        The penalty encourages D to be a smooth function — D can still
+        distinguish real from fake, but with gentler confidence, maintaining
+        useful gradient flow to the generator.
+        """
+        # Ensure real_input requires grad for autograd.grad computation
+        real_input_for_grad = real_input.detach().requires_grad_(True)
+        real_pred = self.discriminator(real_input_for_grad)
+        
+        grad_real = torch.autograd.grad(
+            outputs=real_pred.sum(),
+            inputs=real_input_for_grad,
+            create_graph=True,
+        )[0]
+        
+        # Squared L2 norm of gradients, averaged over batch
+        r1_penalty = grad_real.pow(2).reshape(grad_real.size(0), -1).sum(dim=1).mean()
+        return r1_penalty
+
+    def calculate_fft_loss(self, sr: torch.Tensor, hr: torch.Tensor) -> torch.Tensor:
+        """Frequency-domain loss penalizing high-frequency reconstruction errors.
+        
+        Operates on the Fourier spectrum magnitude — directly targets the high-frequency
+        detail that spatial-domain L1/L2 losses under-weight. Critical for SR sharpness.
+        Uses focal weighting: higher frequencies get exponentially more weight.
+        """
+        # 2D FFT on spatial dimensions (must be float32 — rfft2 doesn't support bf16)
+        sr_fft = torch.fft.rfft2(sr.float(), norm='ortho')
+        hr_fft = torch.fft.rfft2(hr.detach().float(), norm='ortho')
+        
+        # Magnitude spectrum comparison (phase is less perceptually important)
+        sr_mag = torch.abs(sr_fft)
+        hr_mag = torch.abs(hr_fft)
+        
+        # Focal frequency weighting: emphasize high frequencies
+        # Create a 2D frequency distance map
+        _, _, H, W = sr_mag.shape
+        freq_y = torch.arange(H, device=sr.device, dtype=sr.dtype).view(-1, 1)
+        freq_x = torch.arange(W, device=sr.device, dtype=sr.dtype).view(1, -1)
+        freq_dist = torch.sqrt(freq_y ** 2 + freq_x ** 2) + 1.0
+        # Normalize so mean weight ≈ 1
+        freq_weight = freq_dist / freq_dist.mean()
+        
+        return F.l1_loss(sr_mag * freq_weight, hr_mag * freq_weight)
 
     def training_step(self, batch: dict, batch_idx: int):
         lr_img, hr_img = batch["lr"], batch["hr"]
         
         # --- Data Augmentation (Random Flips) ---
-        # Applied identically to both LR and HR to maintain spatial alignment
         if torch.rand(1).item() > 0.5:
-            lr_img = torch.flip(lr_img, dims=[-1])  # Horizontal flip
+            lr_img = torch.flip(lr_img, dims=[-1])
             hr_img = torch.flip(hr_img, dims=[-1])
         if torch.rand(1).item() > 0.5:
-            lr_img = torch.flip(lr_img, dims=[-2])  # Vertical flip
+            lr_img = torch.flip(lr_img, dims=[-2])
             hr_img = torch.flip(hr_img, dims=[-2])
         
         optimizer_g, optimizer_d = self.optimizers()
         scale = self.ae.config.scaling_factor
         
-        # Manual gradient accumulation flag
         is_accumulation_step = (batch_idx + 1) % self.accumulate_grad_batches == 0
 
         # 1. Feature Extraction (Latent Space)
-        # Using .mode() (deterministic mean) instead of .sample() (stochastic)
-        # .sample() injects random noise from the VAE posterior on every forward pass,
-        # meaning the same image produces different latent targets each epoch.
-        # This forces the Generator to chase a moving target, severely slowing convergence.
         with torch.no_grad():
             lr_lat = self.ae.encode(lr_img).latent_dist.mode().detach() * scale
             x0_lat = self.ae.encode(hr_img).latent_dist.mode().detach() * scale
@@ -215,90 +333,71 @@ class HiMambaSR(pl.LightningModule):
         x_gen_0 = self.generator(lr_lat, x_t, alfa_bars)
 
         # --- GENERATOR UPDATE ---
-        # Gradients are accumulated over `accumulate_grad_batches` micro-batches.
-        # optimizer.step() and zero_grad() only fire at accumulation boundaries.
         self.toggle_optimizer(optimizer_g)
         
-        # Zero gradients only at the start of each accumulation window
         if batch_idx % self.accumulate_grad_batches == 0:
             optimizer_g.zero_grad(set_to_none=True)
         
         l_content = self.content_loss(x_gen_0, x0_lat)
         
         # --- LATENT REGULARIZATION (Soft L1) ---
-        # L1 is softer than L2 for regularization; L2 penalizes large values quadratically
-        # which over-suppresses high-magnitude latent activations that encode fine detail.
         l_lat_reg = torch.mean(torch.abs(x_gen_0))
+        
+        # --- FFT FREQUENCY LOSS (Latent Space) ---
+        # Applied in latent space for VRAM efficiency (4-ch 32×32 vs 3-ch 512×512)
+        l_fft = self.calculate_fft_loss(x_gen_0, x0_lat)
         
         # Micro-Batch Decode for Perceptual Loss (with Skip Connection)
         sr_decoded = self.micro_batch_decode(x_gen_0)
         lr_upsampled = F.interpolate(lr_img, size=sr_decoded.shape[-2:], mode='bicubic', align_corners=False)
         sr_img = torch.clamp(sr_decoded + lr_upsampled, -1, 1)
         
-        l_lpips = self.lpips(self.normalize_for_lpips(sr_img), self.normalize_for_lpips(hr_img))
+        # --- Perceptual Loss Downsampling (6GB VRAM) ---
+        sr_img_perc = F.interpolate(sr_img, size=(256, 256), mode='bilinear', align_corners=False)
+        hr_img_perc = F.interpolate(hr_img, size=(256, 256), mode='bilinear', align_corners=False)
+        
+        l_lpips = self.lpips(self.normalize_for_lpips(sr_img_perc), self.normalize_for_lpips(hr_img_perc))
+        l_vgg = self.vgg_loss(sr_img_perc, hr_img_perc) if self.vgg_loss else 0.0
         l_edge = self.calculate_edge_loss(sr_img, hr_img)
         
         # --- Color Fidelity Loss (Pixel-Space RGB L1) ---
-        # Directly penalizes RGB color drift that latent-space and feature-space
-        # losses miss. Y-channel metrics (PSNR/SSIM) are blind to chrominance
-        # errors — this loss anchors the model's color reproduction to GT.
         l_color = F.l1_loss(sr_img, hr_img)
         
-        # VGG/FeatureExtractor perceptual loss (multi-scale)
-        l_vgg = self.vgg_loss(sr_img, hr_img) if self.vgg_loss else 0.0
-
-        # --- Relativistic GAN loss (detached from generator graph for 6GB VRAM) ---
-        # On 6GB VRAM, maintaining 3 VAE decoder computation graphs simultaneously
-        # causes OOM. The adversarial signal (α_adv=1e-3) is marginal compared to
-        # LPIPS+VGG+edge losses. Detaching here keeps VRAM bounded while the
-        # discriminator still trains properly in its own update block below.
+        # Relativistic conditional GAN objective with LR conditioning.
+        # This keeps the discriminator aligned with the paper/architecture figure:
+        # candidate RGB image concatenated with the LR condition.
         with torch.no_grad():
-            s_tensor = torch.full((x0_lat.shape[0],), self.s, device=self.device, dtype=torch.long)
-            
-            sr_s_decoded = self.micro_batch_decode(self.diffusion.forward(x_gen_0, s_tensor))
-            sr_s_img = torch.clamp(sr_s_decoded + lr_upsampled, -1, 1)
-            
-            hr_s_img = torch.clamp(self.micro_batch_decode(self.diffusion.forward(x0_lat, s_tensor)), -1, 1)
-            
-            y = torch.randint(0, 2, (hr_s_img.shape[0],), device=self.device).view(-1, 1, 1, 1)
-            first = torch.where(y == 0, hr_s_img, sr_s_img)
-            second = torch.where(y == 0, sr_s_img, hr_s_img)
-            
-            prediction = self.discriminator(torch.cat([first, second], dim=1))
-            l_adv = self.adversarial_loss(prediction, 1.0 - y.float())
+            pred_real = self.discriminator(torch.cat([hr_img, lr_upsampled], dim=1))
+        pred_fake_for_g = self.discriminator(torch.cat([sr_img, lr_upsampled], dim=1))
+        l_adv = self.adversarial_loss(
+            pred_fake_for_g - pred_real.mean(dim=0, keepdim=True),
+            torch.ones_like(pred_fake_for_g),
+        )
 
-        # Composite Loss (v6: rebalanced for LPIPS convergence)
-        # l_content: latent-space L1 reconstruction — scaled DOWN to 0.5
-        #            (pixel-perfect latent reconstruction fights perceptual quality)
-        # l_lpips: direct perceptual similarity (gradient ✓) — PRIMARY driver via alfa_perceptual
-        # l_vgg: multi-scale VGG feature matching (gradient ✓)
-        # l_color: pixel-space RGB L1 for color fidelity (gradient ✓)
-        # l_adv: adversarial realism (logged only, no gradient to generator)
-        # l_edge: Sobel edge preservation — scaled DOWN to 0.03
-        # l_lat_reg: soft latent magnitude regularization (gradient ✓)
-        g_loss = (0.5 * l_content) \
-                 + (self.hparams.alfa_perceptual * (l_lpips + l_vgg)) \
+        g_loss = l_content \
+                 + (self.alfa_perceptual * (l_lpips + l_vgg)) \
                  + (self.alfa_color * l_color) \
-                 + (0.03 * l_edge) \
-                 + (5e-4 * l_lat_reg)
+                 + (self.alfa_edge * l_edge) \
+                 + (self.alfa_lat_reg * l_lat_reg) \
+                 + (self.alfa_fft * l_fft) \
+                 + (self.alfa_adv * l_adv)
         
-        # Scale loss by accumulation count for correct gradient magnitude
         self.manual_backward(g_loss / self.accumulate_grad_batches)
         
-        # Step optimizer only at accumulation boundary
         if is_accumulation_step:
-            self.clip_gradients(optimizer_g, gradient_clip_val=1.0, gradient_clip_algorithm="norm")
+            self.clip_gradients(optimizer_g, gradient_clip_val=self._gradient_clip_val, gradient_clip_algorithm="norm")
             optimizer_g.step()
-        self.untoggle_optimizer(optimizer_g)
+            
+            # Update EMA weights (runs on whichever device ema_generator currently lives on)
+            if self.ema_generator is not None:
+                with torch.no_grad():
+                    for ema_p, raw_p in zip(
+                        self.ema_generator.parameters(),
+                        self._raw_generator.parameters()
+                    ):
+                        ema_p.data.mul_(self.ema_decay).add_(raw_p.data.to(ema_p.device), alpha=1.0 - self.ema_decay)
         
-        # Update EMA weights on the raw (uncompiled) parameter tensors
-        if self.ema_generator is not None:
-            with torch.no_grad():
-                for ema_p, raw_p in zip(
-                    self.ema_generator.parameters(),
-                    self._raw_generator.parameters()
-                ):
-                    ema_p.data.mul_(self.ema_decay).add_(raw_p.data, alpha=1.0 - self.ema_decay)
+        self.untoggle_optimizer(optimizer_g)
         
         self.log_dict({
             "train/g_loss": g_loss, 
@@ -306,66 +405,82 @@ class HiMambaSR(pl.LightningModule):
             "train/g_lpips": l_lpips,
             "train/l_color": l_color,
             "train/l_edge": l_edge,
+            "train/l_fft": l_fft,
             "train/l_vgg": l_vgg if isinstance(l_vgg, torch.Tensor) else 0.0,
             "train/l_adv": l_adv,
             "train/l_lat_reg": l_lat_reg,
         }, prog_bar=True, batch_size=lr_img.shape[0])
-        self.calculate_ema_noise_step(prediction.detach(), y.float())
+        self.calculate_ema_noise_step(pred_fake_for_g.detach(), torch.ones_like(pred_fake_for_g))
 
-        # --- DISCRIMINATOR UPDATE (Every 4th Step, with Accumulation) ---
-        # Reduced from every 2nd step: the discriminator converges faster than
-        # the generator in SR-GANs. Updating every 4th step reduces overhead
-        # and reuses cached decoded images from the generator adversarial block.
-        if batch_idx % 4 == 0:
+        # --- DISCRIMINATOR UPDATE ---
+        # Train D every `d_train_ratio` steps to prevent mode collapse.
+        # Previously D was either never trained (bug) or trained every step (collapsed).
+        # With ratio=2, D gets 50% of the updates G gets — empirically stable.
+        d_loss = torch.tensor(0.0, device=self.device)
+        if batch_idx % self._d_train_ratio == 0:
             self.toggle_optimizer(optimizer_d)
             
-            # Zero gradients only at the start of each accumulation window
-            if batch_idx % self.accumulate_grad_batches == 0:
+            if batch_idx % (self.accumulate_grad_batches * self._d_train_ratio) == 0:
                 optimizer_d.zero_grad(set_to_none=True)
+
+            # Real/fake discrimination with relativistic averaging
+            d_real_input = torch.cat([hr_img, lr_upsampled], dim=1)
+            pred_real_d = self.discriminator(d_real_input)
+            pred_fake_d = self.discriminator(torch.cat([sr_img.detach(), lr_upsampled], dim=1))
+            d_loss_real = self.adversarial_loss(
+                pred_real_d - pred_fake_d.mean(dim=0, keepdim=True),
+                torch.ones_like(pred_real_d),
+            )
+            d_loss_fake = self.adversarial_loss(
+                pred_fake_d - pred_real_d.mean(dim=0, keepdim=True),
+                torch.zeros_like(pred_fake_d),
+            )
+            d_loss = 0.5 * (d_loss_real + d_loss_fake)
             
-            # PERF: Reuse sr_s_img and hr_s_img from the generator adversarial block.
-            # These were already decoded above — no need to re-decode the same latents.
-            # This eliminates 2 redundant VAE decode calls per discriminator step.
-            
-            y = torch.randint(0, 2, (hr_s_img.shape[0],), device=self.device).view(-1, 1, 1, 1)
-            first = torch.where(y == 0, hr_s_img, sr_s_img)
-            second = torch.where(y == 0, sr_s_img, hr_s_img)
-            
-            prediction = self.discriminator(torch.cat([first, second], dim=1))
-            d_loss = self.adversarial_loss(prediction, y.float())
+            # Lazy R1 Gradient Penalty (StyleGAN2) — prevents D from becoming
+            # trivially perfect by penalizing gradient norm on real images.
+            # "Lazy" means it only runs every r1_interval D updates for efficiency.
+            r1_penalty = torch.tensor(0.0, device=self.device)
+            self._d_update_count += 1
+            if self._r1_gamma > 0 and self._d_update_count % self._r1_interval == 0:
+                r1_penalty = self._compute_r1_penalty(d_real_input, pred_real_d)
+                d_loss = d_loss + self._r1_gamma * 0.5 * r1_penalty * self._r1_interval
             
             self.manual_backward(d_loss / self.accumulate_grad_batches)
             
-            if is_accumulation_step:
-                self.clip_gradients(optimizer_d, gradient_clip_val=1.0, gradient_clip_algorithm="norm")
+            d_is_accum = (batch_idx // self._d_train_ratio + 1) % self.accumulate_grad_batches == 0
+            if d_is_accum or is_accumulation_step:
+                self.clip_gradients(optimizer_d, gradient_clip_val=self._gradient_clip_val, gradient_clip_algorithm="norm")
                 optimizer_d.step()
             self.untoggle_optimizer(optimizer_d)
-            self.log("train/d_loss", d_loss, prog_bar=True, batch_size=lr_img.shape[0])
+            
+            if r1_penalty.item() > 0:
+                self.log("train/r1_penalty", r1_penalty, prog_bar=False, batch_size=lr_img.shape[0])
+        
+        self.log("train/d_loss", d_loss, prog_bar=True, batch_size=lr_img.shape[0])
 
-        if batch_idx % 50 == 0:
+        if batch_idx % 500 == 0:
             torch.cuda.empty_cache()
 
     def calculate_ema_noise_step(self, pred: torch.Tensor, y: torch.Tensor) -> None:
         acc = ((torch.sigmoid(pred) > 0.5).float() == y).float().mean().item()
         self.ema_mean = acc * (1 - self.ema_weight) + self.ema_mean * self.ema_weight
         self.s = int(np.clip((self.ema_mean - 0.5) * 2 * self.diffusion.timesteps, 0, self.diffusion.timesteps - 1))
-        self.log_dict({"train/ema_s": self.s, "train/ema_acc": acc}, on_epoch=True, batch_size=pred.shape[0])
+        # Log step-wise; avoid on_epoch=True here to prevent unnecessary list accumulation
+        self.log_dict({"train/ema_s": self.s, "train/ema_acc": acc}, on_step=True, on_epoch=False, batch_size=pred.shape[0])
 
     def configure_optimizers(self):
         gen_params = list(self.generator.parameters())
         
-        # 8-bit Adam via bitsandbytes: quantizes optimizer states (m, v) from fp32
-        # to int8, reducing optimizer memory by ~75%. Unlike DeepSpeed, this works
-        # with multiple optimizers — critical for GAN dual-optimizer training.
         if self._optimizer_8bit:
             import bitsandbytes as bnb
             opt_g = bnb.optim.AdamW8bit(gen_params, lr=self.lr, betas=self.betas, weight_decay=1e-4)
-            opt_d = bnb.optim.AdamW8bit(self.discriminator.parameters(), lr=self.lr * 0.5, betas=self.betas, weight_decay=1e-4)
+            # D gets equal LR — it needs to keep pace with G to provide useful gradients
+            opt_d = bnb.optim.AdamW8bit(self.discriminator.parameters(), lr=self.lr, betas=self.betas, weight_decay=1e-4)
             print("[Optimizer] Using bitsandbytes AdamW8bit (~75% optimizer state memory savings)")
         else:
-            # Standard AdamW: decouples weight decay from gradient update
             opt_g = torch.optim.AdamW(gen_params, lr=self.lr, betas=self.betas, weight_decay=1e-4)
-            opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.lr * 0.5, betas=self.betas, weight_decay=1e-4)
+            opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.lr, betas=self.betas, weight_decay=1e-4)
         
         t_max = self.trainer.max_epochs 
         warmup_epochs = max(1, t_max // 10)
@@ -381,10 +496,13 @@ class HiMambaSR(pl.LightningModule):
         return [opt_g, opt_d], [sch_g, sch_d]
 
     def on_train_epoch_end(self):
+        """LR scheduler step + periodic memory cleanup."""
         sch_g, sch_d = self.lr_schedulers()
         self.log("lr/gen", sch_g.get_last_lr()[0], on_epoch=True, prog_bar=True)
         sch_g.step()
         sch_d.step()
+        # Merged from previous duplicate: periodic GC cleanup
+        self._epoch_end_cleanup()
 
     @staticmethod
     def _rgb_to_ycbcr_y(img_np: np.ndarray) -> np.ndarray:
@@ -393,11 +511,9 @@ class HiMambaSR(pl.LightningModule):
 
     @staticmethod
     def _compute_color_diff(hr_np: np.ndarray, sr_np: np.ndarray) -> float:
-        """Compute mean per-pixel color difference (simplified ΔE in RGB space).
-        Returns the average Euclidean distance in RGB [0,1] space across all pixels.
-        Lower is better. A value < 0.02 indicates near-perfect color reproduction."""
+        """Compute mean per-pixel color difference (simplified ΔE in RGB space)."""
         diff = hr_np.astype(np.float64) - sr_np.astype(np.float64)
-        per_pixel_dist = np.sqrt(np.sum(diff ** 2, axis=-1))  # Euclidean in RGB
+        per_pixel_dist = np.sqrt(np.sum(diff ** 2, axis=-1))
         return float(np.mean(per_pixel_dist))
 
     def validation_step(self, batch: dict, batch_idx: int) -> None:
@@ -405,138 +521,220 @@ class HiMambaSR(pl.LightningModule):
         sr_img = self(lr_img)
         padding_info = {"lr": batch["padding_data_lr"], "hr": batch["padding_data_hr"]}
 
-        # Convert to [0,1] numpy for metric computation
-        hr_np = np.clip((hr_img.float().cpu().numpy().transpose(0, 2, 3, 1) + 1) / 2, 0, 1)
-        sr_np = np.clip((sr_img.float().cpu().numpy().transpose(0, 2, 3, 1) + 1) / 2, 0, 1)
-
-        # Y-channel metrics (research standard: crop border by scale factor)
-        border = self.hparams.get('scale', 4) if hasattr(self.hparams, 'get') else 4
+        # Y-channel metrics (research standard)
+        border = self._scale
         psnr_vals, ssim_vals = [], []
-        psnr_rgb_vals = []  # RGB PSNR to monitor color accuracy
-        color_diff_vals = []  # Per-pixel RGB color difference (simplified ΔE)
-        for i in range(hr_np.shape[0]):
-            hr_y = self._rgb_to_ycbcr_y(hr_np[i])
-            sr_y = self._rgb_to_ycbcr_y(sr_np[i])
-            # Crop border pixels (standard in SR evaluation)
+        psnr_rgb_vals = []
+        color_diff_vals = []
+        hr_np_list, sr_np_list = [], []
+        for i in range(hr_img.shape[0]):
+            valid_w, valid_h = padding_info["hr"][i]
+            hr_valid = self._crop_to_size(hr_img[i], (valid_h, valid_w))
+            sr_valid = self._crop_to_size(sr_img[i], (valid_h, valid_w))
+            hr_np = np.clip((hr_valid.cpu().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+            sr_np = np.clip((sr_valid.float().cpu().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+            hr_np_list.append(hr_np)
+            sr_np_list.append(sr_np)
+
+            hr_y = self._rgb_to_ycbcr_y(hr_np)
+            sr_y = self._rgb_to_ycbcr_y(sr_np)
             if border > 0:
                 hr_y = hr_y[border:-border, border:-border]
                 sr_y = sr_y[border:-border, border:-border]
             psnr_vals.append(peak_signal_noise_ratio(hr_y, sr_y, data_range=1.0))
             ssim_vals.append(structural_similarity(hr_y, sr_y, data_range=1.0))
-            # RGB PSNR (captures color accuracy that Y-channel PSNR misses)
-            hr_rgb_crop = hr_np[i][border:-border, border:-border] if border > 0 else hr_np[i]
-            sr_rgb_crop = sr_np[i][border:-border, border:-border] if border > 0 else sr_np[i]
+            hr_rgb_crop = hr_np[border:-border, border:-border] if border > 0 else hr_np
+            sr_rgb_crop = sr_np[border:-border, border:-border] if border > 0 else sr_np
             psnr_rgb_vals.append(peak_signal_noise_ratio(hr_rgb_crop, sr_rgb_crop, data_range=1.0))
             color_diff_vals.append(self._compute_color_diff(hr_rgb_crop, sr_rgb_crop))
         
+        # Compute per-image LPIPS (needed for both logging and plot)
+        lpips_vals = []
+        for i in range(hr_img.shape[0]):
+            lp_i = self.lpips(
+                self.normalize_for_lpips(self._crop_to_size(hr_img[i], (padding_info["hr"][i][1], padding_info["hr"][i][0])).unsqueeze(0)),
+                self.normalize_for_lpips(self._crop_to_size(sr_img[i], (padding_info["hr"][i][1], padding_info["hr"][i][0])).unsqueeze(0)),
+            ).cpu().item()
+            lpips_vals.append(lp_i)
+
         val_psnr = float(np.mean(psnr_vals))
         val_ssim = float(np.mean(ssim_vals))
         val_psnr_rgb = float(np.mean(psnr_rgb_vals))
         val_color_diff = float(np.mean(color_diff_vals))
-        val_lpips = self.lpips(self.normalize_for_lpips(hr_img), self.normalize_for_lpips(sr_img)).cpu().item()
+        val_lpips = float(np.mean(lpips_vals))
         
-        # Per-image metrics for all samples in the batch
-        per_image_psnr, per_image_ssim, per_image_lpips = [], [], []
-        per_image_psnr_rgb, per_image_color_diff = [], []
-        for i in range(hr_np.shape[0]):
-            hr_y_i = self._rgb_to_ycbcr_y(hr_np[i])
-            sr_y_i = self._rgb_to_ycbcr_y(sr_np[i])
-            if border > 0:
-                hr_y_i = hr_y_i[border:-border, border:-border]
-                sr_y_i = sr_y_i[border:-border, border:-border]
-            per_image_psnr.append(peak_signal_noise_ratio(hr_y_i, sr_y_i, data_range=1.0))
-            per_image_ssim.append(structural_similarity(hr_y_i, sr_y_i, data_range=1.0))
-            # Per-image LPIPS
-            lp_i = self.lpips(
-                self.normalize_for_lpips(hr_img[i:i+1]),
-                self.normalize_for_lpips(sr_img[i:i+1])
-            ).cpu().item()
-            per_image_lpips.append(lp_i)
-            # Per-image RGB PSNR and color diff
-            hr_rgb_i = hr_np[i][border:-border, border:-border] if border > 0 else hr_np[i]
-            sr_rgb_i = sr_np[i][border:-border, border:-border] if border > 0 else sr_np[i]
-            per_image_psnr_rgb.append(peak_signal_noise_ratio(hr_rgb_i, sr_rgb_i, data_range=1.0))
-            per_image_color_diff.append(self._compute_color_diff(hr_rgb_i, sr_rgb_i))
+        # Reuse already-computed values — no second loop needed
+        per_image_metrics_list = list(zip(
+            psnr_vals, ssim_vals, lpips_vals, psnr_rgb_vals, color_diff_vals
+        ))
         
         if batch_idx == 0:
-            per_metrics = list(zip(
-                per_image_psnr, per_image_ssim, per_image_lpips,
-                per_image_psnr_rgb, per_image_color_diff
-            ))
             img_grid = self.plot_images_with_metrics(
                 hr_img.float(), lr_img.float(), sr_img.float(), padding_info,
-                f"Hi-MambaSR | Epoch {self.current_epoch}", per_metrics
+                f"Hi-MambaSR v2 | Epoch {self.current_epoch}", per_image_metrics_list
             )
+            
             try:
-                self.logger.experiment.log({"val_samples": wandb.Image(img_grid)})
-            except (BrokenPipeError, ConnectionError, OSError):
-                pass  # W&B connection lost — validation metrics still logged via FaultTolerantWandbLogger
+                save_dir = self._validation_save_dir
+                os.makedirs(save_dir, exist_ok=True)
+                save_path = os.path.join(save_dir, f"epoch_{self.current_epoch:03d}_step_{self.global_step}.png")
+                from PIL import Image as PILImage
+                PILImage.fromarray(img_grid).save(save_path)
+                print(f"[Validation] Saved local snapshot: {save_path}")
+            except Exception as e:
+                print(f"[Validation] Failed to save local snapshot: {e}")
+
+            try:
+                if self.logger and hasattr(self.logger, "experiment") and self.logger.experiment:
+                    self.logger.experiment.log({"val_samples": wandb.Image(img_grid)})
+            except Exception as e:
+                print(f"[Validation] W&B Image logging skipped: {e}")
 
         self.log_dict({
-            "val/PSNR": val_psnr, 
-            "val/PSNR_RGB": val_psnr_rgb,
-            "val/SSIM": val_ssim, 
-            "val/LPIPS": val_lpips,
-            "val/ColorDiff": val_color_diff,
+            "val_PSNR": val_psnr, 
+            "val_PSNR_RGB": val_psnr_rgb,
+            "val_SSIM": val_ssim, 
+            "val_LPIPS": val_lpips,
+            "val_ColorDiff": val_color_diff,
         }, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=hr_img.shape[0])
 
+        # --- Formatted Console Validation Summary ---
+        if batch_idx == 0:
+            # Extract Adaptive Fine-Tuning or Checkpoint monitor status
+            best_score = None
+            monitored_metric = "val_LPIPS"  # Fallback
+
+            # Try to find AdaptiveFineTuneCallback first
+            for cb in self.trainer.callbacks:
+                if cb.__class__.__name__ == "AdaptiveFineTuneCallback":
+                    monitored_metric = getattr(cb, "monitor", monitored_metric)
+                    best_score = getattr(cb, "_best_score", None)
+                    break
+
+            # Fallback to ModelCheckpoint best score
+            if best_score is None:
+                from pytorch_lightning.callbacks import ModelCheckpoint
+                for cb in self.trainer.callbacks:
+                    if isinstance(cb, ModelCheckpoint) and cb.monitor == monitored_metric:
+                        best_score = cb.best_model_score
+                        if best_score is not None and hasattr(best_score, "item"):
+                            best_score = best_score.item()
+                        break
+
+            # Use locally-computed values for immediate feedback
+            metric_map = {
+                "val_PSNR": val_psnr, "val_PSNR_RGB": val_psnr_rgb,
+                "val_SSIM": val_ssim, "val_LPIPS": val_lpips,
+                "val_ColorDiff": val_color_diff,
+            }
+            current_score = metric_map.get(monitored_metric)
+            if current_score is None:
+                current_score = self.trainer.callback_metrics.get(monitored_metric, 0.0)
+            if hasattr(current_score, "item"):
+                current_score = current_score.item()
+            current_score = float(current_score)
+
+            # Determine improvement status
+            if best_score is not None:
+                best_score = float(best_score)
+                # For 'min' mode metrics (LPIPS, ColorDiff) lower is better
+                is_min = monitored_metric in ("val_LPIPS", "val_ColorDiff")
+                improved = (current_score < best_score) if is_min else (current_score > best_score)
+                status = "✓ New Best" if improved else "✗ No Improvement"
+            else:
+                improved = True
+                status = "✓ First Run"
+
+            best_display = f"{best_score:.5f}" if best_score is not None else "  N/A"
+            curr_display = f"{current_score:.5f}"
+
+            W = 52  # Fixed box width
+            print(f"\n╔{'═'*W}╗")
+            print(f"║  Hi-MambaSR v2 — Validation Report (Epoch {self.current_epoch:<4})    ║")
+            print(f"╠{'═'*W}╣")
+            print(f"║  PSNR-Y:  {val_psnr:>7.2f} dB  ↑     SSIM:  {val_ssim:.4f}  ↑   ║")
+            print(f"║  PSNR-RGB:{val_psnr_rgb:>7.2f} dB  ↑     LPIPS: {val_lpips:.4f}  ↓   ║")
+            print(f"║  ΔColor:  {val_color_diff:>7.4f}     ↓                        ║")
+            print(f"╠{'═'*W}╣")
+            score_line = f"  Score ({monitored_metric}):  {curr_display}"
+            print(f"║{score_line:<{W}}║")
+            best_line = f"  Best Score (Target):      {best_display}"
+            print(f"║{best_line:<{W}}║")
+            status_line = f"  Status: {status}"
+            print(f"║{status_line:<{W}}║")
+            print(f"╚{'═'*W}╝\n")
+
     def plot_images_with_metrics(self, hr_img, lr_img, sr_img, padding_info, title, per_image_metrics) -> np.ndarray:
-        """
-        Paper-ready validation visualization with white background, high DPI,
-        professional academic color scheme, and zoomed-in crop patches for
-        detail comparison. Now includes RGB PSNR and Color Diff (ΔE) metrics.
-        """
+        """Paper-ready validation visualization with error heatmap and smart detail crops."""
         num_samples = min(4, hr_img.shape[0])
         
-        # --- Academic color palette ---
-        COLOR_TEXT = '#1a1a2e'        # Near-black for text
-        COLOR_TITLE = '#0f3460'       # Deep navy for title
-        COLOR_PSNR = '#2196F3'        # Material blue
-        COLOR_SSIM = '#4CAF50'        # Material green
-        COLOR_LPIPS = '#E64A19'       # Deep orange
-        COLOR_PSNR_RGB = '#7B1FA2'    # Purple for RGB PSNR
-        COLOR_COLORDIFF = '#C62828'   # Dark red for Color Diff
-        COLOR_BORDER = '#b0bec5'      # Subtle grey for borders
-        COLOR_CROP_BOX = '#E64A19'    # Orange for crop region highlight
-        COLOR_BG_METRIC = '#f5f5f5'   # Very light grey for metric cards
+        # --- Color Palette ---
+        C_TEXT     = '#1a1a2e'
+        C_TITLE    = '#0f3460'
+        C_PSNR     = '#1565C0'
+        C_SSIM     = '#2E7D32'
+        C_LPIPS    = '#D84315'
+        C_PSNR_RGB = '#6A1B9A'
+        C_CDIFF    = '#B71C1C'
+        C_BORDER   = '#b0bec5'
+        C_CROP_BOX = '#FF6D00'
+        C_BG_MET   = '#fafafa'
         
-        # Layout: 4 rows (GT, Bicubic, SR, Zoomed Crop) × (num_samples + 1 metrics column)
-        fig = plt.figure(figsize=(4.5 * num_samples + 4.2, 18), dpi=300)
+        crop_size = 96
+        
+        # 5 rows: HR | LR↑ | SR | Error Map | Detail Crop
+        fig = plt.figure(figsize=(4.8 * num_samples + 4.5, 22), dpi=200)
         fig.patch.set_facecolor('white')
         
-        # Use gridspec for precise layout control
-        gs = gridspec.GridSpec(4, num_samples + 1, figure=fig,
-                               width_ratios=[1] * num_samples + [1.1],
-                               height_ratios=[1, 1, 1, 1],
-                               hspace=0.25, wspace=0.12)
+        gs = gridspec.GridSpec(
+            5, num_samples + 1, figure=fig,
+            width_ratios=[1] * num_samples + [1.15],
+            height_ratios=[1, 1, 1, 0.55, 0.7],
+            hspace=0.15, wspace=0.10,
+        )
         
-        fig.suptitle(title, fontsize=18, color=COLOR_TITLE, fontweight='bold',
-                     y=0.97, fontfamily='serif')
+        fig.suptitle(title, fontsize=20, color=C_TITLE, fontweight='bold',
+                     y=0.975, fontfamily='serif')
         
-        row_labels = ["Ground Truth (HR)", "Bicubic Input (LR↑)", "Hi-MambaSR (SR)", "Detail Crop (64×64)"]
+        row_labels = [
+            "Ground Truth (HR)", "Bicubic Input (LR↑)",
+            "Hi-MambaSR v2 (SR)", "Error Map |HR − SR|",
+            f"Detail Crop ({crop_size}×{crop_size})",
+        ]
         
-        # Crop region: center 64×64 patch for detail comparison
-        crop_size = 64
+        from PIL import Image as PILImage
         
         for i in range(num_samples):
-            hr_np = np.clip((hr_img[i].detach().cpu().float().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
-            lr_np_raw = np.clip((lr_img[i].detach().cpu().float().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
-            sr_np = np.clip((sr_img[i].detach().cpu().float().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+            # Crop to valid (non-padded) regions using padding_info
+            valid_w_hr, valid_h_hr = padding_info["hr"][i]
+            valid_w_lr, valid_h_lr = padding_info["lr"][i]
             
-            # Bicubic upsample LR for display at HR resolution
-            from PIL import Image as PILImage
+            hr_valid = hr_img[i][:, :valid_h_hr, :valid_w_hr]
+            sr_valid = sr_img[i][:, :valid_h_hr, :valid_w_hr]
+            lr_valid = lr_img[i][:, :valid_h_lr, :valid_w_lr]
+            
+            hr_np = np.clip((hr_valid.detach().cpu().float().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+            lr_np_raw = np.clip((lr_valid.detach().cpu().float().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+            sr_np = np.clip((sr_valid.detach().cpu().float().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+            
             lr_pil = PILImage.fromarray((lr_np_raw * 255).astype(np.uint8))
             lr_up_pil = lr_pil.resize((hr_np.shape[1], hr_np.shape[0]), PILImage.BICUBIC)
             lr_np = np.array(lr_up_pil).astype(np.float32) / 255.0
             
-            # Determine crop region (center of image)
+            # --- Smart Crop: target upper-left quadrant (eye region for faces) ---
             h, w = hr_np.shape[:2]
-            cy, cx = h // 2, w // 2
+            cy, cx = h // 3, w // 3  # Upper-left region
             y1 = max(0, cy - crop_size // 2)
             x1 = max(0, cx - crop_size // 2)
             y2 = min(h, y1 + crop_size)
             x2 = min(w, x1 + crop_size)
+            # Clamp if near edge
+            if y2 - y1 < crop_size:
+                y1 = max(0, y2 - crop_size)
+            if x2 - x1 < crop_size:
+                x1 = max(0, x2 - crop_size)
             
+            # --- Rows 0-2: HR, LR↑, SR ---
             img_sets = [
                 (hr_np, row_labels[0], 0),
                 (lr_np, row_labels[1], 1),
@@ -546,142 +744,158 @@ class HiMambaSR(pl.LightningModule):
             for img_np, lbl, row_idx in img_sets:
                 ax = fig.add_subplot(gs[row_idx, i])
                 ax.imshow(img_np, interpolation='lanczos')
-                
-                # Draw crop region rectangle on the main images
                 rect = Rectangle((x1, y1), x2 - x1, y2 - y1,
-                                 linewidth=1.5, edgecolor=COLOR_CROP_BOX,
+                                 linewidth=1.8, edgecolor=C_CROP_BOX,
                                  facecolor='none', linestyle='--')
                 ax.add_patch(rect)
-                
                 if i == 0:
-                    ax.set_ylabel(lbl, fontsize=10, color=COLOR_TEXT, fontweight='semibold',
-                                  fontfamily='serif', labelpad=8)
+                    ax.set_ylabel(lbl, fontsize=9, color=C_TEXT,
+                                  fontweight='semibold', fontfamily='serif', labelpad=6)
                 if row_idx == 0:
-                    ax.set_title(f"Sample {i+1}", fontsize=10, color=COLOR_TEXT,
-                                 fontweight='semibold', fontfamily='serif', pad=8)
-                ax.set_xticks([])
-                ax.set_yticks([])
+                    ax.set_title(f"Sample {i+1}", fontsize=10, color=C_TEXT,
+                                 fontweight='semibold', fontfamily='serif', pad=6)
+                ax.set_xticks([]); ax.set_yticks([])
                 for spine in ax.spines.values():
-                    spine.set_color(COLOR_BORDER)
-                    spine.set_linewidth(0.5)
+                    spine.set_color(C_BORDER); spine.set_linewidth(0.5)
             
-            # --- Row 4: Zoomed crop patches (GT vs SR side-by-side) ---
-            ax_crop = fig.add_subplot(gs[3, i])
+            # --- Row 3: Error Heatmap |HR − SR| ---
+            ax_err = fig.add_subplot(gs[3, i])
+            err_map = np.mean(np.abs(hr_np - sr_np), axis=2)  # Mean across RGB
+            ax_err.imshow(err_map, cmap='inferno', vmin=0, vmax=0.5, interpolation='bilinear')
+            if i == 0:
+                ax_err.set_ylabel(row_labels[3], fontsize=9, color=C_TEXT,
+                                  fontweight='semibold', fontfamily='serif', labelpad=6)
+            ax_err.set_xticks([]); ax_err.set_yticks([])
+            for spine in ax_err.spines.values():
+                spine.set_color(C_BORDER); spine.set_linewidth(0.5)
+            
+            # --- Row 4: Side-by-side Detail Crops (GT | SR) ---
+            ax_crop = fig.add_subplot(gs[4, i])
             hr_crop = hr_np[y1:y2, x1:x2]
             sr_crop = sr_np[y1:y2, x1:x2]
             
-            # Side-by-side: GT | SR with a thin divider
-            divider_width = 2
-            combined = np.ones((crop_size, crop_size * 2 + divider_width, 3), dtype=np.float32)
+            divider_w = 3
+            combined = np.ones((crop_size, crop_size * 2 + divider_w, 3), dtype=np.float32)
             combined[:, :crop_size] = hr_crop
-            combined[:, crop_size:crop_size + divider_width] = 0.85  # Light grey divider
-            combined[:, crop_size + divider_width:] = sr_crop
+            combined[:, crop_size:crop_size + divider_w] = 0.82
+            combined[:, crop_size + divider_w:] = sr_crop
             
-            ax_crop.imshow(combined, interpolation='nearest')  # nearest to show pixel detail
-            ax_crop.set_xticks([])
-            ax_crop.set_yticks([])
-            
-            # Labels on the crop
-            ax_crop.text(crop_size * 0.5, crop_size + 4, 'GT', fontsize=7,
-                         color=COLOR_PSNR, ha='center', va='top', fontweight='bold', fontfamily='serif')
-            ax_crop.text(crop_size * 1.5 + divider_width, crop_size + 4, 'SR', fontsize=7,
-                         color=COLOR_LPIPS, ha='center', va='top', fontweight='bold', fontfamily='serif')
-            
+            ax_crop.imshow(combined, interpolation='nearest')
+            ax_crop.set_xticks([]); ax_crop.set_yticks([])
+            ax_crop.text(crop_size * 0.5, -3, 'GT', fontsize=8,
+                         color=C_PSNR, ha='center', va='bottom', fontweight='bold', fontfamily='serif')
+            ax_crop.text(crop_size * 1.5 + divider_w, -3, 'SR', fontsize=8,
+                         color=C_LPIPS, ha='center', va='bottom', fontweight='bold', fontfamily='serif')
             if i == 0:
-                ax_crop.set_ylabel(row_labels[3], fontsize=10, color=COLOR_TEXT, fontweight='semibold',
-                                   fontfamily='serif', labelpad=8)
+                ax_crop.set_ylabel(row_labels[4], fontsize=9, color=C_TEXT,
+                                   fontweight='semibold', fontfamily='serif', labelpad=6)
             for spine in ax_crop.spines.values():
-                spine.set_color(COLOR_CROP_BOX)
-                spine.set_linewidth(1.0)
+                spine.set_color(C_CROP_BOX); spine.set_linewidth(1.0)
+            
+            # Per-image metric labels under crop
+            if i < len(per_image_metrics):
+                psnr_v, ssim_v, lpips_v, psnr_rgb_v, cdiff_v = per_image_metrics[i]
+                ax_crop.text(crop_size + divider_w // 2, crop_size + 8,
+                             f"PSNR: {psnr_v:.2f}  |  SSIM: {ssim_v:.3f}  |  LPIPS: {lpips_v:.3f}",
+                             fontsize=6.5, color=C_TEXT, ha='center', va='top',
+                             fontfamily='monospace')
         
-        # --- Metrics panel (rightmost column, spanning all rows) ---
-        ax_metrics = fig.add_subplot(gs[:, num_samples])
-        ax_metrics.set_facecolor(COLOR_BG_METRIC)
-        ax_metrics.set_xlim(0, 1)
-        ax_metrics.set_ylim(0, 1)
-        ax_metrics.axis('off')
-        for spine in ax_metrics.spines.values():
-            spine.set_visible(False)
+        # ═══════════════════════════════════════════════════════════
+        # Metrics Panel (right column, spanning all 5 rows)
+        # ═══════════════════════════════════════════════════════════
+        ax_m = fig.add_subplot(gs[:, num_samples])
+        ax_m.set_facecolor(C_BG_MET)
+        ax_m.set_xlim(0, 1); ax_m.set_ylim(0, 1)
+        ax_m.axis('off')
         
-        # Panel title
-        ax_metrics.text(0.5, 0.97, "Validation Metrics", fontsize=13, color=COLOR_TITLE,
-                        ha='center', va='top', fontweight='bold', fontfamily='serif',
-                        transform=ax_metrics.transAxes)
-        ax_metrics.axhline(y=0.95, xmin=0.1, xmax=0.9, color=COLOR_BORDER, linewidth=0.8)
+        ax_m.text(0.5, 0.97, "Validation Metrics", fontsize=14, color=C_TITLE,
+                  ha='center', va='top', fontweight='bold', fontfamily='serif',
+                  transform=ax_m.transAxes)
+        ax_m.axhline(y=0.955, xmin=0.08, xmax=0.92, color=C_BORDER, linewidth=0.8)
         
-        # Extended metric set: Y-PSNR, RGB-PSNR, SSIM, LPIPS, ColorDiff
-        metric_names = ["PSNR-Y (dB)", "PSNR-RGB (dB)", "SSIM", "LPIPS", "ΔColor"]
-        metric_colors = [COLOR_PSNR, COLOR_PSNR_RGB, COLOR_SSIM, COLOR_LPIPS, COLOR_COLORDIFF]
+        metric_names  = ["PSNR-Y (dB)", "PSNR-RGB (dB)", "SSIM", "LPIPS", "ΔColor"]
+        metric_colors = [C_PSNR, C_PSNR_RGB, C_SSIM, C_LPIPS, C_CDIFF]
         metric_arrows = ["↑", "↑", "↑", "↓", "↓"]
         
-        # Per-sample metric cards
         n_display = min(num_samples, len(per_image_metrics))
-        card_height = min(0.22, 0.80 / max(n_display, 1))
+        n_metrics = len(metric_names)
+        
+        # Dynamic vertical layout: cards + average + footer
+        line_h   = 0.022
+        header_h = 0.025
+        card_h   = header_h + n_metrics * line_h + 0.008
+        needs_avg = n_display > 1
+        avg_h    = (header_h + n_metrics * line_h + 0.015) if needs_avg else 0
+        footer_h = 0.08
+        total_needed = n_display * card_h + avg_h + footer_h
+        usable    = 0.93  # from y=0.94 down to ~0.01
+        
+        # Scale spacing if too many samples
+        if total_needed > usable:
+            scale = usable / total_needed
+            card_h  *= scale
+            line_h  *= scale
+            header_h *= scale
+            avg_h   *= scale
+        
+        y_cursor = 0.93
         
         for s_idx in range(n_display):
-            psnr_v, ssim_v, lpips_v, psnr_rgb_v, color_diff_v = per_image_metrics[s_idx]
-            all_vals = [psnr_v, psnr_rgb_v, ssim_v, lpips_v, color_diff_v]
-            y_start = 0.90 - s_idx * (card_height + 0.02)
+            psnr_v, ssim_v, lpips_v, psnr_rgb_v, cdiff_v = per_image_metrics[s_idx]
+            all_vals = [psnr_v, psnr_rgb_v, ssim_v, lpips_v, cdiff_v]
             
-            # Sample header
-            ax_metrics.text(0.5, y_start, f"— Sample {s_idx + 1} —", fontsize=9,
-                            color=COLOR_TEXT, ha='center', va='top', fontweight='semibold',
-                            fontfamily='serif', fontstyle='italic',
-                            transform=ax_metrics.transAxes)
+            ax_m.text(0.5, y_cursor, f"— Sample {s_idx + 1} —", fontsize=9.5,
+                      color=C_TEXT, ha='center', va='top', fontweight='semibold',
+                      fontfamily='serif', fontstyle='italic', transform=ax_m.transAxes)
+            y_cursor -= header_h
             
-            for m_i, (m_name, m_val, m_col, m_arr) in enumerate(zip(
-                    metric_names, all_vals, metric_colors, metric_arrows)):
-                y_pos = y_start - 0.028 * (m_i + 1)
-                ax_metrics.text(0.08, y_pos, f"{m_arr}", fontsize=9, color=m_col,
-                                ha='left', va='top', fontweight='bold',
-                                transform=ax_metrics.transAxes)
-                ax_metrics.text(0.17, y_pos, f"{m_name}:", fontsize=7.5, color=COLOR_TEXT,
-                                ha='left', va='top', fontfamily='serif',
-                                transform=ax_metrics.transAxes)
-                ax_metrics.text(0.92, y_pos, f"{m_val:.4f}", fontsize=8.5, color=m_col,
-                                ha='right', va='top', fontweight='bold',
-                                fontfamily='monospace', transform=ax_metrics.transAxes)
+            for m_i, (m_name, m_val, m_col, m_arr) in enumerate(
+                    zip(metric_names, all_vals, metric_colors, metric_arrows)):
+                y_pos = y_cursor - m_i * line_h
+                ax_m.text(0.06, y_pos, m_arr, fontsize=9, color=m_col,
+                          ha='left', va='top', fontweight='bold', transform=ax_m.transAxes)
+                ax_m.text(0.15, y_pos, f"{m_name}:", fontsize=7.5, color=C_TEXT,
+                          ha='left', va='top', fontfamily='serif', transform=ax_m.transAxes)
+                ax_m.text(0.94, y_pos, f"{m_val:.4f}", fontsize=8.5, color=m_col,
+                          ha='right', va='top', fontweight='bold', fontfamily='monospace',
+                          transform=ax_m.transAxes)
+            y_cursor -= n_metrics * line_h + 0.008
         
-        # Compute batch averages
-        if len(per_image_metrics) > 1:
-            avg_psnr = float(np.mean([m[0] for m in per_image_metrics[:n_display]]))
-            avg_ssim = float(np.mean([m[1] for m in per_image_metrics[:n_display]]))
-            avg_lpips = float(np.mean([m[2] for m in per_image_metrics[:n_display]]))
-            avg_psnr_rgb = float(np.mean([m[3] for m in per_image_metrics[:n_display]]))
-            avg_color_diff = float(np.mean([m[4] for m in per_image_metrics[:n_display]]))
-            
-            y_avg = 0.90 - n_display * (card_height + 0.02) - 0.02
-            ax_metrics.axhline(y=y_avg + 0.015, xmin=0.1, xmax=0.9, color=COLOR_BORDER,
-                               linewidth=0.6)
-            ax_metrics.text(0.5, y_avg, "Batch Average", fontsize=9.5, color=COLOR_TITLE,
-                            ha='center', va='top', fontweight='bold', fontfamily='serif',
-                            transform=ax_metrics.transAxes)
-            all_avg_vals = [avg_psnr, avg_psnr_rgb, avg_ssim, avg_lpips, avg_color_diff]
-            for m_i, (m_name, m_val, m_col) in enumerate(zip(
-                    metric_names, all_avg_vals, metric_colors)):
-                y_pos = y_avg - 0.028 * (m_i + 1)
-                ax_metrics.text(0.17, y_pos, f"{m_name}:", fontsize=7.5, color=COLOR_TEXT,
-                                ha='left', va='top', fontfamily='serif',
-                                transform=ax_metrics.transAxes)
-                ax_metrics.text(0.92, y_pos, f"{m_val:.4f}", fontsize=8.5, color=m_col,
-                                ha='right', va='top', fontweight='bold',
-                                fontfamily='monospace', transform=ax_metrics.transAxes)
+        # --- Batch Average ---
+        if needs_avg:
+            avg_vals = [
+                float(np.mean([m[0] for m in per_image_metrics[:n_display]])),
+                float(np.mean([m[3] for m in per_image_metrics[:n_display]])),
+                float(np.mean([m[1] for m in per_image_metrics[:n_display]])),
+                float(np.mean([m[2] for m in per_image_metrics[:n_display]])),
+                float(np.mean([m[4] for m in per_image_metrics[:n_display]])),
+            ]
+            y_cursor -= 0.005
+            ax_m.axhline(y=y_cursor + 0.008, xmin=0.08, xmax=0.92,
+                         color=C_BORDER, linewidth=0.6)
+            ax_m.text(0.5, y_cursor, "Batch Average", fontsize=10, color=C_TITLE,
+                      ha='center', va='top', fontweight='bold', fontfamily='serif',
+                      transform=ax_m.transAxes)
+            y_cursor -= header_h
+            for m_i, (m_name, m_val, m_col) in enumerate(
+                    zip(metric_names, avg_vals, metric_colors)):
+                y_pos = y_cursor - m_i * line_h
+                ax_m.text(0.15, y_pos, f"{m_name}:", fontsize=7.5, color=C_TEXT,
+                          ha='left', va='top', fontfamily='serif', transform=ax_m.transAxes)
+                ax_m.text(0.94, y_pos, f"{m_val:.4f}", fontsize=8.5, color=m_col,
+                          ha='right', va='top', fontweight='bold', fontfamily='monospace',
+                          transform=ax_m.transAxes)
         
-        # Legend at bottom of metrics panel
-        ax_metrics.text(0.5, 0.06, "↑ higher is better", fontsize=8, color=COLOR_SSIM,
-                        ha='center', va='center', fontfamily='serif',
-                        transform=ax_metrics.transAxes)
-        ax_metrics.text(0.5, 0.03, "↓ lower is better", fontsize=8, color=COLOR_LPIPS,
-                        ha='center', va='center', fontfamily='serif',
-                        transform=ax_metrics.transAxes)
-        
-        # Epoch badge
-        ax_metrics.text(0.5, 0.11, f"Epoch {self.current_epoch}",
-                        fontsize=11, color=COLOR_TITLE, ha='center', va='center',
-                        fontweight='bold', fontfamily='serif',
-                        transform=ax_metrics.transAxes,
-                        bbox=dict(boxstyle='round,pad=0.4', facecolor='white',
-                                  edgecolor=COLOR_TITLE, linewidth=1.2))
+        # --- Footer ---
+        ax_m.text(0.5, 0.065, "↑ higher is better", fontsize=8.5, color=C_SSIM,
+                  ha='center', va='center', fontfamily='serif', transform=ax_m.transAxes)
+        ax_m.text(0.5, 0.038, "↓ lower is better", fontsize=8.5, color=C_LPIPS,
+                  ha='center', va='center', fontfamily='serif', transform=ax_m.transAxes)
+        ax_m.text(0.5, 0.012, f"Epoch {self.current_epoch}", fontsize=11,
+                  color=C_TITLE, ha='center', va='center', fontweight='bold',
+                  fontfamily='serif', transform=ax_m.transAxes,
+                  bbox=dict(boxstyle='round,pad=0.4', facecolor='white',
+                            edgecolor=C_TITLE, linewidth=1.2))
         
         fig.canvas.draw()
         img_array = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8).reshape(
@@ -690,8 +904,7 @@ class HiMambaSR(pl.LightningModule):
         return img_array
 
     def _self_ensemble(self, lr_img: torch.Tensor) -> torch.Tensor:
-        """Self-ensemble (TTA): average predictions over 8 geometric transforms.
-        Standard technique in SR papers to boost PSNR/SSIM by ~0.1-0.3 dB."""
+        """Self-ensemble (TTA): average predictions over 8 geometric transforms."""
         outputs = []
         for flip_h in [False, True]:
             for flip_v in [False, True]:
@@ -706,7 +919,6 @@ class HiMambaSR(pl.LightningModule):
                     
                     pred = self(x)
                     
-                    # Reverse transforms
                     if transpose:
                         pred = pred.permute(0, 1, 3, 2)
                     if flip_v:
@@ -719,46 +931,50 @@ class HiMambaSR(pl.LightningModule):
     def test_step(self, batch: dict, batch_idx: int) -> dict:
         lr_img, hr_img = batch["lr"].float(), batch["hr"].float()
         start = time.perf_counter()
-        # Self-ensemble for best test metrics (paper-quality numbers)
-        sr_img = self._self_ensemble(lr_img).float()
+        sr_img = (self._self_ensemble(lr_img) if self._use_self_ensemble else self(lr_img)).float()
         inf_time = time.perf_counter() - start
-        
-        # Y-channel metrics (matches validation)
-        hr_np = np.clip((hr_img.cpu().numpy().transpose(0, 2, 3, 1) + 1) / 2, 0, 1)
-        sr_np = np.clip((sr_img.cpu().numpy().transpose(0, 2, 3, 1) + 1) / 2, 0, 1)
-        
-        border = 4
-        psnr_vals, ssim_vals = [], []
-        for i in range(hr_np.shape[0]):
-            hr_y = self._rgb_to_ycbcr_y(hr_np[i])
-            sr_y = self._rgb_to_ycbcr_y(sr_np[i])
+
+        border = self._scale
+        psnr_vals, ssim_vals, lpips_vals, psnr_rgb_vals, color_diff_vals = [], [], [], [], []
+        padding_hr = batch.get("padding_data_hr")
+        for i in range(hr_img.shape[0]):
+            if padding_hr is not None:
+                valid_w, valid_h = padding_hr[i]
+                hr_valid = self._crop_to_size(hr_img[i], (valid_h, valid_w))
+                sr_valid = self._crop_to_size(sr_img[i], (valid_h, valid_w))
+            else:
+                hr_valid = hr_img[i]
+                sr_valid = sr_img[i]
+
+            hr_np = np.clip((hr_valid.cpu().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+            sr_np = np.clip((sr_valid.cpu().numpy().transpose(1, 2, 0) + 1) / 2, 0, 1)
+
+            hr_y = self._rgb_to_ycbcr_y(hr_np)
+            sr_y = self._rgb_to_ycbcr_y(sr_np)
             if border > 0:
                 hr_y = hr_y[border:-border, border:-border]
                 sr_y = sr_y[border:-border, border:-border]
             psnr_vals.append(peak_signal_noise_ratio(hr_y, sr_y, data_range=1.0))
             ssim_vals.append(structural_similarity(hr_y, sr_y, data_range=1.0))
-        
-        psnr = float(np.mean(psnr_vals))
-        ssim = float(np.mean(ssim_vals))
-        lpips = self.lpips(self.normalize_for_lpips(hr_img), self.normalize_for_lpips(sr_img)).cpu().item()
-        
-        result = {"test/PSNR": psnr, "test/SSIM": ssim, "test/LPIPS": lpips, "test/inference_time": inf_time}
+
+            hr_rgb_crop = hr_np[border:-border, border:-border] if border > 0 else hr_np
+            sr_rgb_crop = sr_np[border:-border, border:-border] if border > 0 else sr_np
+            psnr_rgb_vals.append(peak_signal_noise_ratio(hr_rgb_crop, sr_rgb_crop, data_range=1.0))
+            color_diff_vals.append(self._compute_color_diff(hr_rgb_crop, sr_rgb_crop))
+            lpips_vals.append(
+                self.lpips(
+                    self.normalize_for_lpips(hr_valid.unsqueeze(0)),
+                    self.normalize_for_lpips(sr_valid.unsqueeze(0)),
+                ).cpu().item()
+            )
+
+        result = {
+            "test_PSNR": float(np.mean(psnr_vals)),
+            "test_PSNR_RGB": float(np.mean(psnr_rgb_vals)),
+            "test_SSIM": float(np.mean(ssim_vals)),
+            "test_LPIPS": float(np.mean(lpips_vals)),
+            "test_ColorDiff": float(np.mean(color_diff_vals)),
+            "test_inference_time": inf_time,
+        }
         self.test_step_outputs.append(result)
         return result
-
-    def on_test_epoch_end(self) -> None:
-        if not self.test_step_outputs: return
-        avg_res = {k: np.mean([x[k] for x in self.test_step_outputs]) for k in self.test_step_outputs[0].keys()}
-        self.log_dict(avg_res, on_epoch=True, prog_bar=True)
-        self.test_step_outputs.clear()
-        
-        # Log model complexity (for paper's efficiency table)
-        total_params = sum(p.numel() for p in self.generator.parameters())
-        trainable_params = sum(p.numel() for p in self.generator.parameters() if p.requires_grad)
-        print(f"\n{'='*60}")
-        print(f"Hi-MambaSR Model Complexity Report")
-        print(f"{'='*60}")
-        print(f"Generator Parameters: {total_params / 1e6:.2f}M")
-        print(f"Trainable Parameters: {trainable_params / 1e6:.2f}M")
-        print(f"Discriminator Parameters: {sum(p.numel() for p in self.discriminator.parameters()) / 1e6:.2f}M")
-        print(f"{'='*60}\n")

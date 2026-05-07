@@ -13,6 +13,7 @@ Multi-GPU Inference Support: The script is fully compatible with Lightning's acc
 import os
 import warnings
 import logging
+import copy
 import hydra
 import pandas as pd
 import torch
@@ -32,6 +33,10 @@ from scripts.model_config import model_selection
 from scripts.utilis import model_path
 
 log = logging.getLogger(__name__)
+
+
+def canonical_metric_name(metric_name: str) -> str:
+    return metric_name.replace("test/", "").replace("val/", "").replace("test_", "").replace("val_", "")
 
 def save_results_to_csv(results: List[Dict], filename: str) -> None:
     """
@@ -77,7 +82,7 @@ def log_visual_metrics_to_wandb(results: List[Dict], mode: str) -> None:
         except (BrokenPipeError, ConnectionError, OSError):
             log.warning(f"Failed to log W&B chart for {m_name} — connection lost.")
 
-def run_evaluation_suite(cfg, model, trainer: Trainer, test_loader) -> None:
+def run_evaluation_suite(cfg, model, trainer: Trainer, test_loader, dataset_name: str, scale: int) -> List[Dict]:
     """
     Executes a comprehensive evaluation sweep across different diffusion 
     sampling trajectories (DDIM/DDPM) and timestep resolutions.
@@ -101,21 +106,25 @@ def run_evaluation_suite(cfg, model, trainer: Trainer, test_loader) -> None:
             # Capture and clean metrics for reporting
             metrics = trainer.callback_metrics
             for m_key, m_val in metrics.items():
-                clean_name = m_key.replace("test/", "").replace("val/", "")
+                clean_name = canonical_metric_name(m_key)
                 results.append({
                     "model": "Hi-MambaSR",
+                    "dataset": dataset_name,
+                    "scale": scale,
                     "posterior": posterior,
                     "step": step_count,
                     "metric": clean_name,
                     "value": m_val.item() if torch.is_tensor(m_val) else m_val
                 })
+    return results
 
-    # Qualitative Logging
-    log_visual_metrics_to_wandb(results, eval_mode)
 
-    # Persistence
-    if cfg.evaluation.save_results:
-        save_results_to_csv(results, cfg.evaluation.results_file)
+def load_test_loader_for_dataset(cfg, dataset_name: str, scale: int):
+    dataset_cfg = copy.deepcopy(cfg)
+    dataset_cfg.dataset.name = dataset_name
+    dataset_cfg.dataset.scale = scale
+    _, _, test_loader = train_val_test_loader(cfg=dataset_cfg)
+    return dataset_cfg, test_loader
 
 @hydra.main(version_base=None, config_path="conf", config_name="config_mamba")
 def main(cfg) -> None:
@@ -148,17 +157,10 @@ def main(cfg) -> None:
     # Load Model with appropriate Hi-MambaSR architecture injection
     print(f"Initializing Hi-MambaSR architecture on {device}")
     model = model_selection(cfg=cfg, device=device)
-    _, _, test_loader = train_val_test_loader(cfg=cfg)
+    benchmark_datasets = list(cfg.evaluation.get("benchmark_datasets", [cfg.dataset.name]))
+    benchmark_scales = list(cfg.evaluation.get("benchmark_scales", [cfg.dataset.scale]))
 
     # Limit test data for faster evaluation
-    if hasattr(cfg.evaluation, 'limit_test_batches'):
-        test_dataset = test_loader.dataset
-        num_samples = int(len(test_dataset) * cfg.evaluation.limit_test_batches)
-        test_subset = Subset(test_dataset, range(num_samples))
-        test_loader = DataLoader(test_subset, batch_size=test_loader.batch_size, shuffle=False, 
-                                 num_workers=test_loader.num_workers, collate_fn=test_loader.collate_fn, 
-                                 persistent_workers=test_loader.persistent_workers, pin_memory=test_loader.pin_memory)
-
     # Load Weights (Supports both raw state_dicts and Lightning checkpoints)
     print(f"Loading weights from: {cfg.model.load_model}")
     ckpt = torch.load(cfg.model.load_model, map_location=device)
@@ -175,8 +177,34 @@ def main(cfg) -> None:
         logger=logger,
         deterministic=False  # deterministic=True is incompatible with Flash Attention & Mamba CUDA kernels
     )   
+    all_results = []
+    for dataset_name in benchmark_datasets:
+        for scale in benchmark_scales:
+            dataset_cfg, test_loader = load_test_loader_for_dataset(cfg, dataset_name, scale)
+            if test_loader is None:
+                log.warning(f"Skipping dataset={dataset_name}, scale={scale}: no test loader available.")
+                continue
 
-    run_evaluation_suite(cfg, model, trainer, test_loader)
+            if hasattr(cfg.evaluation, 'limit_test_batches'):
+                test_dataset = test_loader.dataset
+                num_samples = max(1, int(len(test_dataset) * cfg.evaluation.limit_test_batches))
+                test_subset = Subset(test_dataset, range(num_samples))
+                test_loader = DataLoader(
+                    test_subset,
+                    batch_size=test_loader.batch_size,
+                    shuffle=False,
+                    num_workers=test_loader.num_workers,
+                    collate_fn=test_loader.collate_fn,
+                    persistent_workers=test_loader.persistent_workers,
+                    pin_memory=test_loader.pin_memory,
+                )
+
+            print(f"\n=== Evaluating dataset={dataset_name}, scale=x{scale} ===")
+            all_results.extend(run_evaluation_suite(dataset_cfg, model, trainer, test_loader, dataset_name, scale))
+
+    log_visual_metrics_to_wandb(all_results, cfg.evaluation.mode)
+    if cfg.evaluation.save_results:
+        save_results_to_csv(all_results, cfg.evaluation.results_file)
 
 if __name__ == "__main__":
     main()

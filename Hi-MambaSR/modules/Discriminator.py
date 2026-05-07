@@ -19,30 +19,33 @@ class DiscriminatorBlock(nn.Module):
     """
     Modular Discriminator Block for Hi-MambaSR.
     
-    Includes a convolutional layer followed by Batch Normalization and 
-    LeakyReLU activation. Supports Spectral Normalization for enhanced 
-    Lipschitz continuity during GAN training.
+    Convolutional block with optional normalization. Default configuration
+    uses Spectral Normalization only (no InstanceNorm) — the modern standard
+    for GAN discriminators. Adding InstanceNorm on top of SN over-constrains
+    the discriminator's representational capacity.
     """
     def __init__(
         self, 
         in_channels: int, 
         out_channels: int, 
         stride: int, 
-        use_sn: bool = False
+        use_sn: bool = True,
+        use_norm: bool = False,
     ) -> None:
         super(DiscriminatorBlock, self).__init__()
         
         conv = nn.Conv2d(
-            in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False
+            in_channels, out_channels, kernel_size=3, stride=stride,
+            padding=1, bias=(not use_norm),
         )
         
         # Spectral Normalization is a research standard to prevent mode collapse
         self.conv = spectral_norm(conv) if use_sn else conv
         
-        # Replaced BatchNorm with InstanceNorm
-        # BatchNorm fails catastrophically with the small micro-batch sizes (e.g., 4) 
-        # required to fit inside 6GB VRAM limits.
-        self.norm = nn.InstanceNorm2d(out_channels, affine=True)
+        # Normalization is optional; disabled by default when using Spectral Norm.
+        # InstanceNorm can be enabled for ablation studies but hurts D capacity
+        # at small batch sizes (e.g., 2) typical of 6GB VRAM setups.
+        self.norm = nn.InstanceNorm2d(out_channels, affine=True) if use_norm else nn.Identity()
         self.lrelu = nn.LeakyReLU(0.2, inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

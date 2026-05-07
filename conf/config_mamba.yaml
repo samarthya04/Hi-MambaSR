@@ -1,85 +1,130 @@
 # ==============================================================================
-# Hi-MambaSR: Hierarchical State-Space Refinement for Latent Diffusion SR
-# Fine-Tune Configuration v6 | Aggressive LPIPS Convergence Sprint → 0.190
-# Resuming from last checkpoint (detected Epoch 24 in logs)
-# Key changes vs v5:
-#   ↑ LR (8e-6→4e-5) with warm restart for stronger gradient signal
-#   ↑ alfa_perceptual (0.70→1.2) to amplify LPIPS+VGG gradients
-#   ↓ alfa_color (0.05→0.02) to reduce pixel-space constraint on perceptual quality
-#   ↑ limit_val_batches (0.25→0.5) for more reliable LPIPS tracking
-#   ↑ max_epochs (40→60) for longer cosine annealing cycle
+# Hi-MambaSR v2: Mamba2 (SSD) Hierarchical State-Space Latent Diffusion SR
+# Fresh Training Configuration | Mamba2 4-Direction + FFT Frequency Loss
+# Key architectural features:
+#   - Mamba2 (SSD): faster training, larger state (d_state=64)
+#   - 4-directional spatial scanning for complete 2D coverage
+#   - Channel widths [64, 96, 128, 192]
+#   - FFT frequency loss for sharper high-frequency reconstruction
+#   - Channel Attention (SE) in bottleneck for adaptive feature selection
+#   - Adaptive fine-tuning: auto-triggers when validation plateaus
+# VRAM target: <5.5 GB peak on RTX 4050 6GB
 # ==============================================================================
 
-mode: 'train-test' 
+seed: 42
+
+mode: 'train' 
 use_perceptual_loss: true 
 
 model:
   name: 'Hi-MambaSR'
-  lr: 1.5e-5                    # Increased for faster convergence to target
-  alfa_perceptual: 0.45         # Reduced to prioritize PSNR recovery and stability
-  alfa_adv: 1e-3                
-  alfa_color: 0.15               # Minimal: pixel-space L1 fights perceptual quality; keep only for stability
-  load_model: 'models/checkpoints/last-v2.ckpt'
-
+  lr: 2e-4                      # Higher initial LR for fresh Mamba2 training
+  alfa_perceptual: 0.1           # Reduced from 0.3 — VGG was dominating total loss (~46%)
+  alfa_adv: 0.02                 # Increased from 5e-3 — D collapse (d_loss→0) starved G of adversarial gradient
+  alfa_color: 0.2                # Increased from 0.1 — outputs had severe color casts
+  alfa_edge: 0.05                # Sobel edge preservation
+  alfa_lat_reg: 5e-4             # Soft latent regularization
+  alfa_fft: 0.05                 # FFT frequency loss weight
+  ema_decay: 0.999
+  r1_gamma: 10.0                 # R1 gradient penalty weight (StyleGAN2) — prevents D mode collapse
+  d_train_ratio: 2               # Train D every 2nd step (50% of G's updates)
+  r1_interval: 16                # Lazy R1: apply penalty every 16th D update for VRAM efficiency
+  load_model: null
+  
 trainer:
-  max_epochs: 60                 # Longer cosine cycle: prevents LR dying too fast (was 40)
+  max_epochs: 80                 # Longer training for Mamba2 convergence
   max_steps: -1
-  check_val_every_n_epoch: 1     # Every-epoch validation for fine-grained LPIPS tracking
-  limit_val_batches: 0.5         # 50% of val set for more reliable LPIPS estimation (was 25%)
-  log_every_n_steps: 10 
+  check_val_every_n_epoch: 3     # Validate every 3 epochs to reduce overhead
+  limit_val_batches: 0.1         # Light validation pass for faster epochs
+  log_every_n_steps: 25          # Reduce logging overhead
   precision: 'bf16-mixed'       
-  accumulate_grad_batches: 8    # Effective batch = 2 × 16 = 32
-  gradient_clip_val: 1.0         # Synced with the Mamba stability fixes in train_model.py
+  accumulate_grad_batches: 8     # Effective batch = 2 × 8 = 16
+  gradient_clip_val: 1.0         
+  every_n_train_steps: 2000
   accelerator: 'gpu' 
   devices: 1
   benchmark: true
-  optimizer_8bit: true            # 8-bit Adam via bitsandbytes: ~75% optimizer state memory savings
-  resume_from_checkpoint: 'models/checkpoints/last-v2.ckpt'
+  optimizer_8bit: true            # 8-bit Adam: ~75% optimizer state savings
+  resume_from_checkpoint: 'models/checkpoints/last-v2.ckpt'  # Resume from epoch 7 (step ~80K) with D regularization fixes
   
 dataset:
   name: 'celeb'               
-  batch_size: 2                 # Physical micro-batch; effective batch = 2 × 16 accumulation = 32
+  batch_size: 2                  # Micro-batch 2 for 6GB VRAM
   resize: true
   scale: 4                     
 
 evaluation:
   mode: 'all'                  
-  steps: [25, 50]             
+  steps: [25]
   posteriors: ['ddim']          
+  use_self_ensemble: false       # Faster evaluation; enable later for final reporting
+  benchmark_datasets: ['set5', 'set14', 'bsd100', 'urban100', 'manga109']
+  benchmark_scales: [2, 3, 4]
   save_results: true
-  results_file: 'evaluation_results/hi_mambasr_benchmarks.csv'
-  limit_test_batches: 0.5  # Use only 10% of test data for faster evaluation
+  results_file: 'evaluation_results/hi_mambasr_v2_benchmarks.csv'
+  limit_test_batches: 0.1
 
 checkpoint:
-  monitor: 'val/LPIPS'        
+  monitor: 'val_LPIPS'        
   dirpath: 'models/checkpoints/' 
-  save_top_k: 5                # Keep top 5 for post-hoc analysis (was 3)
+  save_top_k: 5                
   mode: 'min'
   save_last: true              
-  filename: 'Hi-MambaSR-{epoch:02d}-{val/LPIPS:.4f}'
+  filename: 'Hi-MambaSR-v2-{epoch:02d}-{step}'
 
 autoencoder: 'VAE'             
 feature_extractor: true        
 
-unet:                          
-  - 64
-  - 96
-  - 128
-  - 256                        
+unet:
+  channels:
+    - 64
+    - 96
+    - 128
+    - 192
+  use_swin: true
+  use_mamba: true
+  use_channel_attention: true
+  swin_window_size: 8
+  swin_shift_size: 4
+  mamba_scale_factor: 4
+  mamba_d_state: 64
+  mamba_d_conv: 4
+  mamba_expand: 1
+  mamba_chunk_size: 256
+  scan_directions: 4
 
 diffusion:
   timesteps: 500              
   beta_type: 'cosine'          
   posterior_type: 'ddpm' 
-  validation_timesteps: 50      # Higher quality inference for accurate metric tracking
+  validation_timesteps: 25       # Faster validation sampling
   validation_posterior_type: 'ddim'
 
 discriminator:
   in_channels: 6               
-  channels:
+  channels:                      # 4 stages for better D/G capacity balance (~5M vs 13.4M)
     - 64
     - 128
     - 256
+    - 512
+
+outputs:
+  validation_dir: 'outputs/validations'
+
+finetune:
+  enabled: true                    # Toggle adaptive fine-tuning on/off
+  monitor: 'val_LPIPS'             # Metric to watch (must match checkpoint monitor)
+  mode: 'min'                      # 'min' for LPIPS (lower=better), 'max' for PSNR
+  patience: 3                      # Consecutive non-improving val checks before trigger
+  lr_decay_factor: 0.5             # Multiply LR by this on each trigger
+  min_lr: 1.0e-6                   # Floor LR — fine-tuning won't go below this
+  max_triggers: 3                  # Max number of fine-tuning triggers per run
+  adjust_loss_weights: true        # Shift losses toward GT fidelity on trigger
+  perceptual_decay: 0.8            # ×0.8 alfa_perceptual per trigger (less hallucination)
+  color_boost: 1.25                # ×1.25 alfa_color per trigger (tighter color)
+  edge_boost: 1.15                 # ×1.15 alfa_edge per trigger (sharper edges)
+  fft_boost: 1.15                  # ×1.15 alfa_fft per trigger (better high-freq)
+  min_delta: 0.0001                # Minimum improvement required to reset patience
 
 wandb:
   project: 'Hi-MambaSR'        

@@ -76,7 +76,7 @@ def initialize_model(cfg, device, model_class, use_discriminator=True):
             vgg_loss = VGGLoss_engine()
 
     # 6. Assemble the LightningModule
-    model = model_class(
+    model_kwargs = dict(
         ae=autoencoder,
         discriminator=discriminator,
         unet=unet,
@@ -85,9 +85,24 @@ def initialize_model(cfg, device, model_class, use_discriminator=True):
         alfa_perceptual=cfg.model.alfa_perceptual,
         alfa_adv=cfg.model.alfa_adv,
         alfa_color=cfg.model.get('alfa_color', 0.1),
+        alfa_edge=cfg.model.get('alfa_edge', 0.05),
+        alfa_lat_reg=cfg.model.get('alfa_lat_reg', 5e-4),
+        alfa_fft=cfg.model.get('alfa_fft', 0.05),
+        ema_decay=cfg.model.get('ema_decay', 0.999),
+        validation_timesteps=cfg.diffusion.get('validation_timesteps', 50),
+        validation_posterior_type=cfg.diffusion.get('validation_posterior_type', 'ddim'),
+        use_self_ensemble=cfg.evaluation.get('use_self_ensemble', True),
+        accumulate_grad_batches=cfg.trainer.get('accumulate_grad_batches', 16),
+        gradient_clip_val=cfg.trainer.get('gradient_clip_val', 1.0),
+        validation_save_dir=cfg.get('outputs', {}).get('validation_dir', 'outputs/validations'),
+        scale=cfg.dataset.get('scale', 4),
         vgg_loss=vgg_loss,
         optimizer_8bit=cfg.trainer.get('optimizer_8bit', False),
+        r1_gamma=cfg.model.get('r1_gamma', 10.0),
+        d_train_ratio=cfg.model.get('d_train_ratio', 2),
+        r1_interval=cfg.model.get('r1_interval', 16),
     )
+    model = model_class(**model_kwargs)
 
     # 7. Loading Strategy (Supports both .pth weights and .ckpt training states)
     if cfg.model.load_model:
@@ -103,21 +118,12 @@ def initialize_model(cfg, device, model_class, use_discriminator=True):
             # have different parameter keys (e.g. no bias) compared to legacy checkpoints.
             model.load_state_dict(state_dict, strict=False)
         elif ext == ".ckpt":
-            # Lightning checkpoint recovery
+            # Lightning checkpoint recovery (same kwargs as fresh init)
             model = model_class.load_from_checkpoint(
                 m_path,
                 map_location=device,
                 strict=False,
-                ae=autoencoder,
-                discriminator=discriminator,
-                unet=unet,
-                diffusion=diffusion,
-                learning_rate=cfg.model.lr,
-                alfa_perceptual=cfg.model.alfa_perceptual,
-                alfa_adv=cfg.model.alfa_adv,
-                alfa_color=cfg.model.get('alfa_color', 0.1),
-                vgg_loss=vgg_loss,
-                optimizer_8bit=cfg.trainer.get('optimizer_8bit', False),
+                **model_kwargs,
             )
         else:
             raise ValueError(f"Unsupported weight format: {ext}")

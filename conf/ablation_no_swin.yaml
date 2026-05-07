@@ -1,0 +1,88 @@
+seed: 42
+mode: 'train-test'
+use_perceptual_loss: true
+
+model:
+  name: 'Hi-MambaSR'
+  lr: 2e-4
+  alfa_perceptual: 0.3
+  alfa_adv: 1e-3
+  alfa_color: 0.1
+  alfa_edge: 0.05
+  alfa_lat_reg: 5e-4
+  alfa_fft: 0.05
+  ema_decay: 0.999
+  load_model: null
+
+trainer:
+  max_epochs: 80
+  max_steps: -1
+  check_val_every_n_epoch: 1
+  limit_val_batches: 0.5
+  log_every_n_steps: 10
+  precision: 'bf16-mixed'
+  accumulate_grad_batches: 8
+  gradient_clip_val: 1.0
+  every_n_train_steps: 2000
+  accelerator: 'gpu'
+  devices: 1
+  benchmark: true
+  optimizer_8bit: true
+  resume_from_checkpoint: null
+
+dataset:
+  name: 'celeb'
+  batch_size: 2
+  resize: true
+  scale: 4
+
+evaluation:
+  mode: 'all'
+  steps: [25, 50]
+  posteriors: ['ddim']
+  use_self_ensemble: true
+  save_results: true
+  results_file: 'results/ablation_no_swin.csv'
+
+checkpoint:
+  monitor: 'val_LPIPS'
+  dirpath: 'models/checkpoints/'
+  save_top_k: 3
+  mode: 'min'
+  save_last: true
+  filename: 'Hi-MambaSR-no-swin-{epoch:02d}-{step}'
+
+autoencoder: 'VAE'
+feature_extractor: true
+
+unet:
+  channels: [64, 96, 128, 192]
+  use_swin: false
+  use_mamba: true
+  use_channel_attention: true
+  swin_window_size: 8
+  swin_shift_size: 4
+  mamba_scale_factor: 4
+  mamba_d_state: 64
+  mamba_d_conv: 4
+  mamba_expand: 1
+  mamba_chunk_size: 256
+  scan_directions: 4
+
+diffusion:
+  timesteps: 500
+  beta_type: 'cosine'
+  posterior_type: 'ddpm'
+  validation_timesteps: 50
+  validation_posterior_type: 'ddim'
+
+discriminator:
+  in_channels: 6
+  channels: [64, 128, 256]
+
+outputs:
+  validation_dir: 'outputs/validations'
+
+wandb:
+  project: 'Hi-MambaSR'
+  entity: 'samarthya04-kiit-deemed-to-be-university'

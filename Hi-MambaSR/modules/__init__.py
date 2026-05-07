@@ -1,4 +1,4 @@
-# Hi-MambaSR Module Components
+# Hi-MambaSR v2 Module Components
 from .Diffusion import Diffusion
 from .Discriminator import Discriminator
 from .FeatureExtractor import FeatureExtractor

@@ -3,6 +3,8 @@
 # Fine-tune from best checkpoint on a free Kaggle GPU
 # ==============================================================================
 
+seed: 42
+
 mode: 'train' 
 use_perceptual_loss: true 
 
@@ -11,18 +13,24 @@ model:
   lr: 2e-5
   alfa_perceptual: 0.35
   alfa_adv: 5e-4
+  alfa_color: 0.1
+  alfa_edge: 0.05
+  alfa_lat_reg: 5e-4
+  alfa_fft: 0.05
+  ema_decay: 0.999
   load_model: '/kaggle/input/hi-mambasr-checkpoint/last-v2.ckpt'
 
 trainer:
   max_epochs: 50
   max_steps: -1
-  check_val_every_n_epoch: 3
-  limit_val_batches: 0.25
-  log_every_n_steps: 10 
+  check_val_every_n_epoch: 5
+  limit_val_batches: 0.1
+  log_every_n_steps: 25
   precision: 'bf16-mixed'       
   # T4 has 16GB — can fit batch_size=4, halving accumulation steps
   accumulate_grad_batches: 8    # Effective batch = 4 × 8 = 32
   gradient_clip_val: 1.0
+  every_n_train_steps: 2000
   accelerator: 'gpu' 
   devices: 1
   benchmark: true
@@ -37,33 +45,42 @@ dataset:
 
 evaluation:
   mode: 'all'                  
-  steps: [25, 50]             
+  steps: [25]
   posteriors: ['ddim']          
+  use_self_ensemble: false
   save_results: true
   results_file: 'evaluation_results/hi_mambasr_benchmarks.csv'
 
 checkpoint:
-  monitor: 'val/LPIPS'        
+  monitor: 'val_LPIPS'        
   dirpath: '/kaggle/working/checkpoints/'   # Kaggle persistent output directory
   save_top_k: 2                # Save less — Kaggle has 20GB output limit
   mode: 'min'
   save_last: true              
-  filename: 'Hi-MambaSR-{epoch:02d}-{val/LPIPS:.4f}'
+  filename: 'Hi-MambaSR-{epoch:02d}-{step}'
 
 autoencoder: 'VAE'             
 feature_extractor: true        
 
-unet:                          
-  - 64
-  - 96
-  - 128
-  - 256                        
+unet:
+  channels: [64, 96, 128, 192]
+  use_swin: true
+  use_mamba: true
+  use_channel_attention: true
+  swin_window_size: 8
+  swin_shift_size: 4
+  mamba_scale_factor: 4
+  mamba_d_state: 64
+  mamba_d_conv: 4
+  mamba_expand: 1
+  mamba_chunk_size: 256
+  scan_directions: 4
 
 diffusion:
   timesteps: 500              
   beta_type: 'cosine'          
   posterior_type: 'ddpm' 
-  validation_timesteps: 50
+  validation_timesteps: 25
   validation_posterior_type: 'ddim'
 
 discriminator:
@@ -72,6 +89,23 @@ discriminator:
     - 64
     - 128
     - 256
+
+outputs:
+  validation_dir: '/kaggle/working/outputs/validations'
+
+finetune:
+  enabled: true
+  monitor: 'val_LPIPS'
+  mode: 'min'
+  patience: 3
+  lr_decay_factor: 0.5
+  min_lr: 1.0e-6
+  max_triggers: 3
+  adjust_loss_weights: true
+  perceptual_decay: 0.8
+  color_boost: 1.25
+  edge_boost: 1.15
+  fft_boost: 1.15
 
 wandb:
   project: 'Hi-MambaSR'        
