@@ -17,16 +17,18 @@ from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
 class HiMambaSR(pl.LightningModule):
     """
-    Hi-MambaSR v2: Hierarchical State-Space Refinement for Latent Diffusion Super-Resolution.
+    Hi-MambaSR: Hierarchical State-Space Refinement for Latent Diffusion Super-Resolution.
     
-    Upgrades from v1:
-    - Mamba2 (SSD) backbone for ~2x faster training with lower memory
-    - 4-directional spatial scanning for better 2D feature modeling
-    - FFT-domain frequency loss for sharper high-frequency detail
-    - Streamlined perceptual loss pipeline (LPIPS + single VGG, no redundant FE)
-    - Progressive crop training for faster early convergence
+    This architecture integrates Selective State-Space Models (SSMs) into a latent 
+    diffusion framework to resolve the quadratic complexity of global attention 
+    in high-resolution synthesis. The model leverages:
+    - Mamba2 (SSD) for linear-time global contextual modeling.
+    - 4-directional spatial scanning to maintain 2D spatial locality.
+    - Relativistic Patch-GAN supervision for high-frequency perceptual fidelity.
+    - FFT-domain focal loss for magnitude-aware frequency reconstruction.
     
-    Hardened for 6GB VRAM with Latent Regularization and Micro-Batch Decoding.
+    The framework is explicitly optimized for deployment on hardware with 
+    constrained memory profiles (e.g., 6 GB VRAM).
     """
 
     def __init__(
@@ -65,11 +67,12 @@ class HiMambaSR(pl.LightningModule):
         self.diffusion = diffusion
         self.vgg_loss = vgg_loss
 
-        # L1 produces sharper gradients than MSE for pixel/latent reconstruction
+        # L1 objective minimizes pixel-level distortion; sharper than MSE for SISR.
         self.content_loss = nn.L1Loss()
         self.adversarial_loss = nn.BCEWithLogitsLoss()
         self.lpips = LearnedPerceptualImagePatchSimilarity(net_type="alex", normalize=True)
-        # Freeze LPIPS backbone — it's a metric, not a trainable loss component.
+        
+        # Freeze perceptual backbone parameters to ensure deterministic metric evaluation.
         for param in self.lpips.parameters():
             param.requires_grad = False
 
@@ -95,28 +98,25 @@ class HiMambaSR(pl.LightningModule):
         self._r1_interval = r1_interval
         self._d_update_count = 0
 
-        # Freeze the ENTIRE VAE (encoder + decoder)
+        # Freeze the pre-trained Variational Autoencoder (VAE) to preserve latent manifold.
         for param in self.ae.parameters():
             param.requires_grad = False
 
-        # Store reference to raw (uncompiled) generator for EMA + checkpointing.
         self._raw_generator = unet
-
         self.automatic_optimization = False
         self.test_step_outputs = []
         
-        # EMA (Exponential Moving Average) for generator weights
-        # VRAM Optimizations
+        # Memory Optimization: Enable slicing and tiling for high-resolution latent decoding.
         self.ae.enable_slicing()
         self.ae.enable_tiling()
         
-        # [VRAM OPTIMIZATION] Keep EMA on CPU during training to save ~734MB VRAM.
+        # Memory Optimization: EMA generator is maintained on CPU during training 
+        # to reduce GPU memory pressure (approx. 734MB VRAM savings).
         self.ema_generator = copy.deepcopy(self._raw_generator).cpu()
         self.ema_generator.eval()
         for p in self.ema_generator.parameters():
             p.requires_grad = False
         
-        # Noise difficulty progression (EMA)
         self.ema_weight = 0.99
         self.ema_mean = 0.5
         self.s = 0
@@ -124,34 +124,28 @@ class HiMambaSR(pl.LightningModule):
         self._register_sobel_kernels()
 
     def _epoch_end_cleanup(self) -> None:
-        """Periodic cleanup to prevent it/s degradation due to fragmentation."""
+        """Execute garbage collection and cache clearing to mitigate fragmentation."""
         import gc
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def on_train_start(self) -> None:
-        """Move EMA generator back to CPU after checkpoint restoration.
-        
-        Lightning moves all registered submodules to the training device when
-        restoring from a checkpoint. We undo this for the EMA to preserve the
-        ~734MB VRAM savings during training.
-        """
+        """Handle Lightning state restoration by moving EMA back to host memory."""
         if self.ema_generator is not None and next(self.ema_generator.parameters()).is_cuda:
             self.ema_generator.cpu()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        """Clear incompatible optimizer states when switching optimizer types."""
+        """Clean optimizer states during precision/quantization transitions."""
         if self._optimizer_8bit and 'optimizer_states' in checkpoint:
             for opt_state in checkpoint['optimizer_states']:
                 if 'state' in opt_state:
                     for param_id, state in opt_state['state'].items():
                         if 'exp_avg' in state or 'exp_avg_sq' in state:
                             opt_state['state'] = {}
-                            print("[Checkpoint] Cleared incompatible AdamW optimizer states "
-                                  "(switching to AdamW8bit — states will re-initialize)")
+                            print("[Checkpoint] Purged AdamW states for 8-bit optimizer transition.")
                             break
 
     def _register_sobel_kernels(self):
@@ -161,7 +155,7 @@ class HiMambaSR(pl.LightningModule):
         self.register_buffer('sobel_ky', ky)
 
     def normalize_for_lpips(self, x: torch.Tensor) -> torch.Tensor:
-        """Rescale from [-1, 1] to [0, 1] for LPIPS (initialized with normalize=True)."""
+        """Map [-1, 1] input to [0, 1] perceptual evaluation domain."""
         return torch.clamp((x.float() + 1.0) / 2.0, 0, 1)
 
     def _move_ema_generator(self, device: torch.device | str) -> None:
@@ -174,19 +168,18 @@ class HiMambaSR(pl.LightningModule):
         return img[..., :h, :w]
 
     def on_validation_epoch_start(self) -> None:
-        """Move EMA to GPU for high-quality validation sampling."""
+        """Prepare EMA generator for high-fidelity validation sampling."""
         self._move_ema_generator(self.device)
         self.diffusion.set_timesteps(self._validation_timesteps)
         self.diffusion.set_posterior_type(self._validation_posterior_type)
 
     def on_validation_epoch_end(self) -> None:
-        """Move EMA back to CPU to free VRAM for the next training epoch."""
+        """Offload EMA to host memory to maximize training VRAM efficiency."""
         self._move_ema_generator("cpu")
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def on_test_epoch_start(self) -> None:
-        """Ensure evaluation uses the EMA model on the active device."""
         self._move_ema_generator(self.device)
 
     def on_test_epoch_end(self) -> None:

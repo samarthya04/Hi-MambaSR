@@ -1,17 +1,14 @@
-"""Hi-MambaSR Training Entry Point.
+"""
+Hi-MambaSR Training Entry Point.
 
-Features:
-- Reproducibility: seed_everything(42) for deterministic LPIPS/PSNR across runs.
-- Fault-tolerant W&B: graceful recovery from broken pipes in long training sessions.
-- Adaptive fine-tuning: automatic plateau detection with LR decay and loss rebalancing.
-- Dual checkpointing: best LPIPS (perceptual) and best PSNR (distortion) saved independently.
-- Periodic checkpointing: saves every N steps regardless of validation for crash safety.
-- State-dict serialization: exports clean .pth weights after training for community sharing.
-- Flexible loading: supports both .ckpt (full training state) and .pth (weights only).
+This script manages the lifecycle of the Hi-MambaSR model, including:
+- Deterministic initialization for research reproducibility.
+- Distributed logging with fault-tolerant synchronization.
+- Automated architectural fine-tuning and weight serialization.
 """
 
 import os
-# Prevent W&B socket issues in long-running training sessions
+# Mitigation for asynchronous logging overhead in high-throughput training
 os.environ.setdefault("WANDB_START_METHOD", "thread")
 
 import hydra
@@ -37,19 +34,16 @@ log = logging.getLogger(__name__)
 
 class FaultTolerantWandbLogger(WandbLogger):
     """
-    A WandbLogger wrapper that gracefully handles BrokenPipeError and
-    ConnectionError. When the W&B background service dies (common in
-    long training runs), this prevents the logging failure from crashing
-    the entire training process. Training continues and checkpoints are
-    still saved normally.
-
-    After MAX_WARNINGS consecutive failures, W&B logging is fully disabled
-    to avoid log spam. A reconnection is attempted after RECONNECT_INTERVAL
-    steps to recover if the W&B service comes back.
+    Experimental WandbLogger wrapper designed for robust long-range training.
+    
+    Provides graceful recovery for BrokenPipeError and ConnectionError during 
+    distributed logging. Prevents pipeline failure during network instability 
+    by suppressing non-critical logging exceptions and implementing a 
+    cooldown-based reconnection strategy.
     """
 
     MAX_WARNINGS = 5
-    RECONNECT_INTERVAL = 500  # steps between reconnection attempts
+    RECONNECT_INTERVAL = 500  # Step-wise cooldown before reconnection attempt
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -58,16 +52,14 @@ class FaultTolerantWandbLogger(WandbLogger):
         self._last_reconnect_step = 0
 
     def _try_reconnect(self, step):
-        """Attempt to reinitialize W&B connection after cooldown period."""
+        """Attempt to re-establish logging backend connectivity."""
         if step is None or (step - self._last_reconnect_step) < self.RECONNECT_INTERVAL:
             return False
         self._last_reconnect_step = step
         try:
-            # Test if wandb is still alive by checking the run object
             if wandb.run is not None and wandb.run._backend is not None:
-                # Try a lightweight operation
                 wandb.run.log({}, commit=False)
-                log.info(f"W&B connection recovered at step {step}. Resuming logging.")
+                log.info(f"Logging backend recovered at step {step}.")
                 self._wandb_disabled = False
                 self._wandb_failed_count = 0
                 return True
@@ -77,27 +69,18 @@ class FaultTolerantWandbLogger(WandbLogger):
 
     def log_metrics(self, metrics, step=None):
         if self._wandb_disabled:
-            # Periodically try to reconnect
             if not self._try_reconnect(step):
                 return
         try:
             super().log_metrics(metrics, step=step)
-            # Reset failure count on success
             if self._wandb_failed_count > 0:
                 self._wandb_failed_count = 0
         except (BrokenPipeError, ConnectionError, OSError) as e:
             self._wandb_failed_count += 1
             if self._wandb_failed_count <= self.MAX_WARNINGS:
-                log.warning(
-                    f"W&B logging failed (step={step}): {e}. "
-                    f"({self._wandb_failed_count}/{self.MAX_WARNINGS} warnings before suppression)"
-                )
+                log.warning(f"Logging connectivity warning (step {step}): {e}")
             if self._wandb_failed_count == self.MAX_WARNINGS:
-                log.warning(
-                    "W&B logging disabled for this run due to persistent connection failure. "
-                    f"Will retry every {self.RECONNECT_INTERVAL} steps. "
-                    "Training and checkpointing continue normally."
-                )
+                log.error("Logging backend disabled due to persistent connectivity failure.")
                 self._wandb_disabled = True
                 self._last_reconnect_step = step or 0
 
@@ -107,7 +90,7 @@ class FaultTolerantWandbLogger(WandbLogger):
         try:
             super().log_hyperparams(params)
         except (BrokenPipeError, ConnectionError, OSError) as e:
-            log.warning(f"W&B hyperparams logging failed: {e}.")
+            log.warning(f"Hyperparameter logging failure: {e}")
 
 
 @hydra.main(version_base=None, config_path="conf", config_name="config_mamba")

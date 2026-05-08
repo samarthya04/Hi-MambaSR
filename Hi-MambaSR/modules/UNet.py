@@ -1,7 +1,10 @@
 """
-Hi-MambaSR v2: Hierarchical State-Space Refinement for Latent Diffusion Super-Resolution.
-Upgraded to Mamba2 (SSD) for ~2x faster training with lower memory via chunked computation.
-Ultra-Optimized for 6GB VRAM: Flash Attention + Activation Checkpointing + Mamba2 SSD.
+Hi-MambaSR Architecture: Hierarchical State-Space Refinement.
+
+This module implements the Hybrid U-Net backbone, integrating Selective 
+State-Space Models (Mamba2) and Windowed Transformers (Swin) for multi-scale 
+latent denoising. Optimized for hardware-constrained training via Flash 
+Attention and gradient checkpointing.
 """
 
 import torch
@@ -14,7 +17,7 @@ from typing import List, Union
 
 
 class RMSNorm(nn.Module):
-    """Root Mean Square Normalization for stabilizing State-Space models."""
+    """Root Mean Square Normalization for stable State-Space Duality (SSD) training."""
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
@@ -30,8 +33,11 @@ class RMSNorm(nn.Module):
 
 class SwinBlock(nn.Module):
     """
-    Optimized Swin Transformer Block.
-    Uses Flash Attention and Gradient Checkpointing to survive low VRAM environments.
+    Hierarchical Windowed Transformer Block.
+    
+    Captures localized high-frequency dependencies using windowed self-attention. 
+    Implements Flash Attention and selective gradient checkpointing for 
+    memory efficiency on consumer-grade hardware.
     """
     def __init__(self, dim: int, num_heads: int = 8, window_size: int = 8, shift_size: int = 4):
         super().__init__()
@@ -55,27 +61,23 @@ class SwinBlock(nn.Module):
         )
 
     def _attention_block(self, x, H, W):
-        """Internal function for checkpointing attention mechanism."""
+        """Standard windowed attention with cyclic shift and partition logic."""
         B, Hp, Wp, C = x.shape
-        # Cyclic Shift
         if self.shift_size > 0:
             actual_shift = self.shift_size % self.window_size
             x = torch.roll(x, shifts=(-actual_shift, -actual_shift), dims=(1, 2))
 
-        # Partition
         x = x.view(B, Hp // self.window_size, self.window_size, Wp // self.window_size, self.window_size, C)
         windows = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, self.window_size * self.window_size, C)
 
-        # QKV Split
         qkv = self.qkv(windows).reshape(-1, self.window_size * self.window_size, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
         
-        # Memory Efficient Scaled Dot Product Attention (Flash Attention)
+        # Memory Efficient Scaled Dot Product Attention (Flash Attention kernel)
         attn_out = F.scaled_dot_product_attention(q, k, v)
         attn_out = attn_out.transpose(1, 2).reshape(-1, self.window_size, self.window_size, C)
         attn_out = self.proj(attn_out)
 
-        # Reverse
         x = attn_out.view(B, Hp // self.window_size, Wp // self.window_size, self.window_size, self.window_size, C)
         x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(B, Hp, Wp, C)
 
@@ -87,7 +89,7 @@ class SwinBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
         shortcut = x
-        x = x.permute(0, 2, 3, 1) # To B, H, W, C
+        x = x.permute(0, 2, 3, 1)
         x = self.norm1(x)
 
         pad_h = (self.window_size - H % self.window_size) % self.window_size
@@ -95,12 +97,10 @@ class SwinBlock(nn.Module):
         if pad_h > 0 or pad_w > 0:
             x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
         
-        # Apply Gradient Checkpointing to the memory-heavy attention part
         x = checkpoint(self._attention_block, x, H, W, use_reentrant=False)
 
         x = x.permute(0, 3, 1, 2) + shortcut 
         
-        # FFN
         res = x
         x = self.norm2(x.permute(0, 2, 3, 1))
         x = res + self.mlp(x).permute(0, 3, 1, 2)
@@ -108,8 +108,7 @@ class SwinBlock(nn.Module):
 
 
 class ChannelAttention(nn.Module):
-    """Squeeze-and-Excitation channel attention for adaptive feature recalibration.
-    Lightweight (two FC layers) — negligible VRAM overhead but improves feature selection."""
+    """Squeeze-and-Excitation attention for adaptive feature map recalibration."""
     def __init__(self, dim: int, reduction: int = 8):
         super().__init__()
         self.attention = nn.Sequential(
@@ -128,17 +127,13 @@ class ChannelAttention(nn.Module):
 
 
 class MultiDirectionalMamba2Scan(nn.Module):
-    """Mamba2 (SSD) with 4-directional spatial scanning for 2D feature maps.
+    """
+    4-Directional Selective State-Space (Mamba2) Scanning.
     
-    Mamba2 improvements over Mamba1:
-    - SSD (State Space Duality) algorithm: ~2x faster training via chunked parallel computation
-    - Larger state dimension (d_state=64 vs 32) with lower memory via structured matrices
-    - Built-in RMSNorm for pre-normalization stability
-    - Hardware-optimized chunked scanning (chunk_size=256)
-    
-    4-directional scanning captures spatial relationships from all orientations,
-    critical for 2D image features where Mamba's sequential scanning creates 
-    directional bias.
+    Eliminates directional bias by performing independent causal scans across 
+    both cardinal axes (forward and backward). Optimized via State-Space 
+    Duality (SSD) chunked kernels for linear-time complexity relative to 
+    spatial resolution.
     """
     def __init__(
         self,
