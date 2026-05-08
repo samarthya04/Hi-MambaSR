@@ -101,17 +101,94 @@ def find_local_training_metrics_csv() -> Path | None:
 # Fig 2: Qualitative Visual Comparison
 # ──────────────────────────────────────────────────────────────────────────────
 
+import torch.nn as nn
+import urllib.request
+
+class ResidualDenseBlock(nn.Module):
+    def __init__(self, num_feat=64, num_grow_ch=32):
+        super(ResidualDenseBlock, self).__init__()
+        self.conv1 = nn.Conv2d(num_feat, num_grow_ch, 3, 1, 1)
+        self.conv2 = nn.Conv2d(num_feat + num_grow_ch, num_grow_ch, 3, 1, 1)
+        self.conv3 = nn.Conv2d(num_feat + 2 * num_grow_ch, num_grow_ch, 3, 1, 1)
+        self.conv4 = nn.Conv2d(num_feat + 3 * num_grow_ch, num_grow_ch, 3, 1, 1)
+        self.conv5 = nn.Conv2d(num_feat + 4 * num_grow_ch, num_feat, 3, 1, 1)
+        self.lrelu = nn.LeakyReLU(negative_slope=0.2, inplace=True)
+
+    def forward(self, x):
+        x1 = self.lrelu(self.conv1(x))
+        x2 = self.lrelu(self.conv2(torch.cat((x, x1), 1)))
+        x3 = self.lrelu(self.conv3(torch.cat((x, x1, x2), 1)))
+        x4 = self.lrelu(self.conv4(torch.cat((x, x1, x2, x3), 1)))
+        x5 = self.conv5(torch.cat((x, x1, x2, x3, x4), 1))
+        return x5 * 0.2 + x
+
+class RRDB(nn.Module):
+    def __init__(self, num_feat=64, num_grow_ch=32):
+        super(RRDB, self).__init__()
+        self.rdb1 = ResidualDenseBlock(num_feat, num_grow_ch)
+        self.rdb2 = ResidualDenseBlock(num_feat, num_grow_ch)
+        self.rdb3 = ResidualDenseBlock(num_feat, num_grow_ch)
+
+    def forward(self, x):
+        out = self.rdb1(x)
+        out = self.rdb2(out)
+        out = self.rdb3(out)
+        return out * 0.2 + x
+
+class RRDBNet(nn.Module):
+    def __init__(self, num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32):
+        super(RRDBNet, self).__init__()
+        self.conv_first = nn.Conv2d(num_in_ch, num_feat, 3, 1, 1)
+        self.body = nn.Sequential(*[RRDB(num_feat, num_grow_ch) for _ in range(num_block)])
+        self.conv_body = nn.Conv2d(num_feat, num_feat, 3, 1, 1)
+        self.conv_up1 = nn.Conv2d(num_feat, num_feat, 3, 1, 1)
+        self.conv_up2 = nn.Conv2d(num_feat, num_feat, 3, 1, 1)
+        self.conv_hr = nn.Conv2d(num_feat, num_feat, 3, 1, 1)
+        self.conv_last = nn.Conv2d(num_feat, num_out_ch, 3, 1, 1)
+        self.lrelu = nn.LeakyReLU(negative_slope=0.2, inplace=True)
+
+    def forward(self, x):
+        feat = self.conv_first(x)
+        body_feat = self.conv_body(self.body(feat))
+        feat = feat + body_feat
+        feat = self.lrelu(self.conv_up1(F.interpolate(feat, scale_factor=2, mode='nearest')))
+        feat = self.lrelu(self.conv_up2(F.interpolate(feat, scale_factor=2, mode='nearest')))
+        out = self.conv_last(self.lrelu(self.conv_hr(feat)))
+        return out
+
 def generate_visual_comparison(model, test_loader, device, num_samples=4):
     """
     Generate a side-by-side visual comparison grid.
-    Columns: LR Bicubic ↑4× | Hi-MambaSR (Ours) | Ground Truth HR
+    Columns: LR Bicubic ↑4× | Vanilla GAN | Hi-MambaSR (Ours) | Ground Truth HR
     Each row includes a zoomed-in crop patch.
     """
     print("\n📊 Generating Fig 2: Qualitative Visual Comparison...")
     model.eval()
     
-    samples_lr, samples_sr, samples_hr = [], [], []
-    metrics_per_sample = []
+    # --- Load Vanilla GAN (Real-ESRGAN) ---
+    gan_model = None
+    gan_path = "weights/RealESRGAN_x4plus.pth"
+    if not os.path.exists(gan_path):
+        print("  Downloading Vanilla GAN (Real-ESRGAN) baseline...")
+        os.makedirs("weights", exist_ok=True)
+        try:
+            url = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
+            urllib.request.urlretrieve(url, gan_path)
+        except Exception as e:
+            print(f"  ⚠ Failed to download Real-ESRGAN: {e}")
+            
+    if os.path.exists(gan_path):
+        print("  Loading Vanilla GAN (Real-ESRGAN) baseline...")
+        gan_model = RRDBNet().to(device)
+        ckpt = torch.load(gan_path, map_location=device, weights_only=True)
+        gan_model.load_state_dict(ckpt.get("params_ema", ckpt), strict=True)
+        gan_model.eval()
+    else:
+        print("  ⚠ Vanilla GAN checkpoint not found. Falling back to 3 columns.")
+
+    samples_lr, samples_gan, samples_sr, samples_hr = [], [], [], []
+    metrics_sr_per_sample = []
+    metrics_gan_per_sample = []
     
     with torch.no_grad():
         for batch_idx, batch in enumerate(test_loader):
@@ -128,64 +205,80 @@ def generate_visual_comparison(model, test_loader, device, num_samples=4):
             sr_np = tensor_to_numpy(sr_img)[0]
             hr_np = tensor_to_numpy(hr_img)[0]
             psnr, ssim = compute_metrics(sr_np, hr_np)
-            metrics_per_sample.append((psnr, ssim))
+            metrics_sr_per_sample.append((psnr, ssim))
+
+            if gan_model is not None:
+                lr_01 = (lr_img + 1.0) / 2.0
+                gan_img_01 = gan_model(lr_01)
+                gan_img = (gan_img_01 * 2.0) - 1.0
+                samples_gan.append(gan_img[0])
+                gan_np = tensor_to_numpy(gan_img)[0]
+                psnr_g, ssim_g = compute_metrics(gan_np, hr_np)
+                metrics_gan_per_sample.append((psnr_g, ssim_g))
     
     n = len(samples_lr)
     
-    # Main comparison grid: 2 rows per sample (full image + crop)
-    fig, axes = plt.subplots(n * 2, 3, figsize=(12, 4 * n), dpi=150)
+    # Grid setup
+    if gan_model is not None:
+        col_titles = ["Bicubic ↑4×", "Vanilla GAN", "Hi-MambaSR (Ours)", "Ground Truth"]
+        n_cols = 4
+    else:
+        col_titles = ["Bicubic ↑4×", "Hi-MambaSR (Ours)", "Ground Truth"]
+        n_cols = 3
+
+    fig, axes = plt.subplots(n * 2, n_cols, figsize=(n_cols * 4, 4 * n), dpi=150)
     fig.patch.set_facecolor('white')
     
-    col_titles = ["Bicubic ↑4×", "Hi-MambaSR (Ours)", "Ground Truth"]
-    
     for i in range(n):
-        lr_np = tensor_to_numpy(samples_lr[i].unsqueeze(0))[0]
-        sr_np = tensor_to_numpy(samples_sr[i].unsqueeze(0))[0]
-        hr_np = tensor_to_numpy(samples_hr[i].unsqueeze(0))[0]
-        
-        # Bicubic upscale of LR for display
         lr_up = tensor_to_numpy(
             F.interpolate(samples_lr[i].unsqueeze(0), size=samples_hr[i].shape[-2:], 
                          mode='bicubic', align_corners=False)
         )[0]
+        sr_np = tensor_to_numpy(samples_sr[i].unsqueeze(0))[0]
+        hr_np = tensor_to_numpy(samples_hr[i].unsqueeze(0))[0]
         
-        images = [lr_up, sr_np, hr_np]
-        psnr, ssim = metrics_per_sample[i]
+        images = [lr_up]
+        if gan_model is not None:
+            gan_np = tensor_to_numpy(samples_gan[i].unsqueeze(0))[0]
+            images.append(gan_np)
+        images.extend([sr_np, hr_np])
         
-        # Define crop region (center 25% of the image)
         h, w = hr_np.shape[:2]
         ch, cw = h // 4, w // 4
         cy, cx = h // 2 - ch // 2, w // 2 - cw // 2
         
         for j, img in enumerate(images):
-            # Full image row
             ax = axes[i * 2, j] if n > 1 else axes[0, j]
             ax.imshow(img, interpolation='lanczos')
             ax.axis('off')
             if i == 0:
                 ax.set_title(col_titles[j], fontsize=12, fontweight='bold', pad=12)
             
-            # Draw crop rectangle on full image
             rect = plt.Rectangle((cx, cy), cw, ch, linewidth=1.5, edgecolor='#E64A19', facecolor='none', linestyle='--')
             ax.add_patch(rect)
             
-            # Cropped zoom row
             ax_crop = axes[i * 2 + 1, j] if n > 1 else axes[1, j]
             ax_crop.imshow(img[cy:cy+ch, cx:cx+cw], interpolation='nearest')
             ax_crop.axis('off')
             
-            # Add border to crops
             for spine in ax_crop.spines.values():
                 spine.set_visible(True)
                 spine.set_color('#E64A19')
                 spine.set_linewidth(1.0)
-        
-        # Add metrics annotation
-        ax_sr_crop = axes[i * 2 + 1, 1] if n > 1 else axes[1, 1]
-        ax_sr_crop.text(0.05, 0.05, f"PSNR: {psnr:.2f}\nSSIM: {ssim:.4f}", 
-                       transform=ax_sr_crop.transAxes, fontsize=9, color='white',
-                       fontweight='bold', va='bottom',
-                       bbox=dict(boxstyle='round,pad=0.4', facecolor='#1a1a2e', alpha=0.8, edgecolor='none'))
+            
+            # Add metrics
+            if col_titles[j] == "Hi-MambaSR (Ours)":
+                psnr, ssim = metrics_sr_per_sample[i]
+                ax_crop.text(0.05, 0.05, f"PSNR: {psnr:.2f}\nSSIM: {ssim:.4f}", 
+                            transform=ax_crop.transAxes, fontsize=9, color='white',
+                            fontweight='bold', va='bottom',
+                            bbox=dict(boxstyle='round,pad=0.4', facecolor='#1a1a2e', alpha=0.8, edgecolor='none'))
+            elif col_titles[j] == "Vanilla GAN":
+                psnr, ssim = metrics_gan_per_sample[i]
+                ax_crop.text(0.05, 0.05, f"PSNR: {psnr:.2f}\nSSIM: {ssim:.4f}", 
+                            transform=ax_crop.transAxes, fontsize=9, color='white',
+                            fontweight='bold', va='bottom',
+                            bbox=dict(boxstyle='round,pad=0.4', facecolor='#1a1a2e', alpha=0.8, edgecolor='none'))
     
     fig.suptitle("Qualitative Visual Comparison (4× Super-Resolution)", fontsize=16, fontweight='bold', y=0.98)
     plt.tight_layout(rect=[0, 0.03, 1, 0.95])
