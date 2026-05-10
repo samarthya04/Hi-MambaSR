@@ -51,11 +51,16 @@ class AdaptiveFineTuneCallback(Callback):
         min_lr: float = 1e-6,
         max_triggers: int = 3,
         adjust_loss_weights: bool = True,
-        perceptual_decay: float = 0.8,
-        color_boost: float = 1.25,
-        edge_boost: float = 1.15,
-        fft_boost: float = 1.15,
+        perceptual_decay: float = 0.95,
+        color_boost: float = 1.2,
+        edge_boost: float = 1.1,
+        fft_boost: float = 1.1,
         min_delta: float = 1e-4,
+        # New Composite Score Weights
+        w_lpips: float = 1.0,
+        w_psnr: float = 0.01,
+        w_ssim: float = 0.5,
+        w_color: float = 0.1,
     ):
         super().__init__()
         self.monitor = monitor
@@ -70,6 +75,12 @@ class AdaptiveFineTuneCallback(Callback):
         self.edge_boost = edge_boost
         self.fft_boost = fft_boost
         self.min_delta = min_delta
+        
+        # Scoring weights
+        self.w_lpips = w_lpips
+        self.w_psnr = w_psnr
+        self.w_ssim = w_ssim
+        self.w_color = w_color
 
         # Internal state
         self._best_score = None
@@ -123,11 +134,28 @@ class AdaptiveFineTuneCallback(Callback):
         if trainer.sanity_checking:
             return
 
-        # Read the monitored metric from the callback_metrics dict
+        # Read all relevant metrics for a composite evaluation
         metrics = trainer.callback_metrics
-        if self.monitor not in metrics:
-            return
-        current = float(metrics[self.monitor])
+        
+        lpips = float(metrics.get("val_LPIPS", 1.0))
+        psnr = float(metrics.get("val_PSNR", 0.0))
+        ssim = float(metrics.get("val_SSIM", 0.0))
+        color_err = float(metrics.get("val_ColorDiff", 1.0))
+
+        # Calculate a Composite Fidelity Score (Lower is Better)
+        # PSNR is mapped to (Target - Current) / Target to normalize
+        target_psnr = 35.0
+        psnr_score = max(0, target_psnr - psnr) / target_psnr
+        
+        current_composite = (
+            self.w_lpips * lpips +
+            self.w_ssim * (1.0 - ssim) +
+            self.w_psnr * psnr_score * 10.0 + # Boosted importance for distortion
+            self.w_color * color_err
+        )
+        
+        # Log for logging and monitoring
+        pl_module.log("val_CompositeScore", current_composite, prog_bar=True, sync_dist=True)
 
         # Track the best checkpoint path from the primary ModelCheckpoint
         for cb in trainer.callbacks:
@@ -136,16 +164,15 @@ class AdaptiveFineTuneCallback(Callback):
                     self._best_ckpt_path = cb.best_model_path
                     break
 
-        if self._is_improvement(current):
-            self._best_score = current
+        if self._is_improvement(current_composite):
+            self._best_score = current_composite
             self._wait = 0
             return
 
         self._wait += 1
         log.info(
-            f"[AdaptiveFineTune] {self.monitor} did not improve "
-            f"(best={self._best_score:.5f}, current={current:.5f}). "
-            f"Patience {self._wait}/{self.patience}."
+            f"[AdaptiveFineTune] Composite Score: {current_composite:.4f} "
+            f"(best={self._best_score:.4f}). Patience {self._wait}/{self.patience}."
         )
 
         if self._wait < self.patience:
@@ -302,43 +329,69 @@ class AdaptiveFineTuneCallback(Callback):
     # Step 3: Shift loss weights toward distortion fidelity
     # ------------------------------------------------------------------
     def _shift_loss_weights(self, pl_module):
+        """Intelligently diagnose the failure mode and adjust loss weights."""
+        metrics = pl_module.trainer.callback_metrics
+        lpips = float(metrics.get("val_LPIPS", 0.5))
+        psnr = float(metrics.get("val_PSNR", 20.0))
+        ssim = float(metrics.get("val_SSIM", 0.6))
+        color_err = float(metrics.get("val_ColorDiff", 0.05))
+
         changes = []
+        
+        # --- DIAGNOSTIC 1: Severe Reconstruction Failure (PSNR < 15dB) ---
+        if psnr < 15.0:
+            log.warning("[AdaptiveFineTune] Diagnostic: Severe Reconstruction Failure. Prioritizing content and color.")
+            if hasattr(pl_module, "alfa_color"):
+                pl_module.alfa_color *= 2.0
+                changes.append(f"alfa_color (URGENT BOOST): {pl_module.alfa_color:.4f}")
+            if hasattr(pl_module, "alfa_lat_reg"):
+                pl_module.alfa_lat_reg *= 2.0
+                changes.append(f"alfa_lat_reg (URGENT BOOST): {pl_module.alfa_lat_reg:.4f}")
+            # Reduce adversarial influence to stabilize
+            if hasattr(pl_module, "alfa_adv"):
+                pl_module.alfa_adv *= 0.5
+                changes.append(f"alfa_adv (STABILIZE REDUCTION): {pl_module.alfa_adv:.4f}")
+        
+        # --- DIAGNOSTIC 2: Blurriness / Loss of Detail (High LPIPS, Good PSNR) ---
+        elif lpips > 0.4 and psnr > 18.0:
+            log.info("[AdaptiveFineTune] Diagnostic: Blurry output. Prioritizing Perceptual & Adv.")
+            if hasattr(pl_module, "alfa_perceptual"):
+                # Actually BOOST perceptual if it's too blurry
+                pl_module.alfa_perceptual *= 1.2
+                changes.append(f"alfa_perceptual (SHARPNESS BOOST): {pl_module.alfa_perceptual:.4f}")
+            if hasattr(pl_module, "alfa_adv"):
+                pl_module.alfa_adv *= 1.15
+                changes.append(f"alfa_adv (GAN BOOST): {pl_module.alfa_adv:.4f}")
 
-        # Reduce perceptual weight — but NOT too aggressively since we monitor LPIPS.
-        # Only apply a mild reduction to avoid making LPIPS unoptimizable.
-        if hasattr(pl_module, "alfa_perceptual"):
+        # --- DIAGNOSTIC 3: Structural artifacts / Frequency errors ---
+        if ssim < 0.65 or lpips > 0.5:
+            log.info("[AdaptiveFineTune] Diagnostic: Structural distortion. Boosting Edge & FFT.")
+            if hasattr(pl_module, "alfa_edge"):
+                pl_module.alfa_edge *= self.edge_boost
+                changes.append(f"alfa_edge: {pl_module.alfa_edge:.4f}")
+            if hasattr(pl_module, "alfa_fft"):
+                pl_module.alfa_fft *= self.fft_boost
+                changes.append(f"alfa_fft: {pl_module.alfa_fft:.4f}")
+
+        # --- DIAGNOSTIC 4: Color Shift ---
+        if color_err > 0.08:
+            log.info("[AdaptiveFineTune] Diagnostic: Color shift detected. Boosting Color loss.")
+            if hasattr(pl_module, "alfa_color"):
+                pl_module.alfa_color *= self.color_boost
+                changes.append(f"alfa_color: {pl_module.alfa_color:.4f}")
+
+        # Fallback/Safety: Mild perceptual decay if no specific failure is diagnosed
+        # but we triggered due to plateau. Prevents over-hallucination.
+        if not changes and hasattr(pl_module, "alfa_perceptual"):
             old = pl_module.alfa_perceptual
-            # Mild decay: 0.9 instead of the configured value, clamped to a floor
-            effective_decay = max(self.perceptual_decay, 0.85)
-            pl_module.alfa_perceptual = max(old * effective_decay, 0.04)
-            # Also update hparams so logging stays consistent
-            if hasattr(pl_module, "hparams"):
-                pl_module.hparams.alfa_perceptual = pl_module.alfa_perceptual
-            changes.append(f"alfa_perceptual: {old:.4f} → {pl_module.alfa_perceptual:.4f}")
+            pl_module.alfa_perceptual = max(old * self.perceptual_decay, 0.05)
+            changes.append(f"alfa_perceptual (SAFETY DECAY): {old:.4f} → {pl_module.alfa_perceptual:.4f}")
 
-        # Boost color fidelity
-        if hasattr(pl_module, "alfa_color"):
-            old = pl_module.alfa_color
-            pl_module.alfa_color = old * self.color_boost
-            if hasattr(pl_module, "hparams"):
-                pl_module.hparams.alfa_color = pl_module.alfa_color
-            changes.append(f"alfa_color: {old:.4f} → {pl_module.alfa_color:.4f}")
-
-        # Boost edge preservation
-        if hasattr(pl_module, "alfa_edge"):
-            old = pl_module.alfa_edge
-            pl_module.alfa_edge = old * self.edge_boost
-            if hasattr(pl_module, "hparams"):
-                pl_module.hparams.alfa_edge = pl_module.alfa_edge
-            changes.append(f"alfa_edge: {old:.4f} → {pl_module.alfa_edge:.4f}")
-
-        # Boost FFT frequency loss
-        if hasattr(pl_module, "alfa_fft"):
-            old = pl_module.alfa_fft
-            pl_module.alfa_fft = old * self.fft_boost
-            if hasattr(pl_module, "hparams"):
-                pl_module.hparams.alfa_fft = pl_module.alfa_fft
-            changes.append(f"alfa_fft: {old:.4f} → {pl_module.alfa_fft:.4f}")
+        # Update hparams for all changed values
+        if hasattr(pl_module, "hparams"):
+            for attr in ["alfa_perceptual", "alfa_color", "alfa_edge", "alfa_fft", "alfa_adv", "alfa_lat_reg"]:
+                if hasattr(pl_module, attr):
+                    setattr(pl_module.hparams, attr, getattr(pl_module, attr))
 
         if changes:
             log.info(

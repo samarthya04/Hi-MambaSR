@@ -26,7 +26,7 @@ model:
   alfa_lat_reg: 5e-4
   alfa_fft: 0.0575                # Reset to optimal value (was drifted to 0.076)
   ema_decay: 0.999
-  r1_gamma: 10.0                 # R1 gradient penalty weight (StyleGAN2) — prevents D mode collapse
+  r1_gamma: 20.0                 # R1 gradient penalty weight (StyleGAN2) — prevents D mode collapse
   d_train_ratio: 2               # Train D every 2nd step (50% of G's updates)
   r1_interval: 16                # Lazy R1: apply penalty every 16th D update for VRAM efficiency
   load_model: null
@@ -45,7 +45,7 @@ trainer:
   devices: 1
   benchmark: true
   optimizer_8bit: true            # 8-bit Adam: ~75% optimizer state savings
-  resume_from_checkpoint: 'models/checkpoints/Hi-MambaSR-23-48602.ckpt'  # Resume from best LPIPS (0.5991) at epoch 23
+  resume_from_checkpoint: null  # Fresh start from Epoch 23 weights (resets triggers/epoch)
   
 dataset:
   name: 'celeb'               
@@ -113,18 +113,22 @@ outputs:
 
 finetune:
   enabled: true                    # Toggle adaptive fine-tuning on/off
-  monitor: 'val_LPIPS'             # Metric to watch (must match checkpoint monitor)
-  mode: 'min'                      # 'min' for LPIPS (lower=better), 'max' for PSNR
-  patience: 4                      # Consecutive non-improving val checks before trigger
+  monitor: 'val_CompositeScore'    # Intelligent multi-metric monitoring
+  mode: 'min'                      # Composite Score (lower is better)
+  patience: 3                      # Faster response for research iterations
   lr_decay_factor: 0.5             # Multiply LR by this on each trigger
-  min_lr: 1.0e-6                   # Floor LR — fine-tuning won't go below this
-  max_triggers: 3                  # Max number of fine-tuning triggers per run
-  adjust_loss_weights: true        # Shift losses toward GT fidelity on trigger
-  perceptual_decay: 0.8            # ×0.8 alfa_perceptual per trigger (less hallucination)
-  color_boost: 1.25                # ×1.25 alfa_color per trigger (tighter color)
-  edge_boost: 1.15                 # ×1.15 alfa_edge per trigger (sharper edges)
-  fft_boost: 1.15                  # ×1.15 alfa_fft per trigger (better high-freq)
-  min_delta: 0.0001                # Minimum improvement required to reset patience
+  min_lr: 1.0e-6                   # Floor LR
+  max_triggers: 5                  # Increased for more granular refinement
+  adjust_loss_weights: true        # Shift losses based on diagnostics
+  perceptual_decay: 0.95           # Milder decay to preserve sharpness
+  color_boost: 1.25                # Adaptive color adjustment factor
+  edge_boost: 1.15                 # Adaptive structural adjustment factor
+  fft_boost: 1.15                  # Adaptive frequency adjustment factor
+  w_lpips: 1.0                     # Weight for LPIPS (Perceptual)
+  w_psnr: 0.05                     # Weight for PSNR (Distortion)
+  w_ssim: 0.5                      # Weight for SSIM (Structure)
+  w_color: 0.2                     # Weight for ColorDiff (Fidelity)
+  min_delta: 0.0001
 
 wandb:
   project: 'Hi-MambaSR'        

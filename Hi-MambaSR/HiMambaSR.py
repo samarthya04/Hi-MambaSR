@@ -179,6 +179,14 @@ class HiMambaSR(pl.LightningModule):
         if self.ema_generator is not None:
             self.ema_generator = self.ema_generator.to(device)
 
+    def on_train_epoch_start(self) -> None:
+        """Ensure the diffusion schedule is reset to full training resolution."""
+        # Critical for publication-grade convergence: prevent validation's 
+        # subsampled 25-step schedule from leaking into the 1000-step training loop.
+        # Sync the diffusion engine with the actual training timesteps from config
+        self.diffusion.set_timesteps(self.diffusion.train_timesteps)
+        self.diffusion.set_posterior_type("ddpm")
+
     @staticmethod
     def _crop_to_size(img: torch.Tensor, size_hw: tuple[int, int]) -> torch.Tensor:
         h, w = size_hw
@@ -334,8 +342,8 @@ class HiMambaSR(pl.LightningModule):
         self.diffusion._ensure_device_cache(self.device)
         alfa_bars = self.diffusion._alpha_bars_device[t]
         
-        # 3. Generator Core Pass
-        x_gen_0 = self.generator(lr_lat, x_t, alfa_bars)
+        # 3. Generator Core Pass (Pass integer timestep 't' for correct embedding)
+        x_gen_0 = self.generator(lr_lat, x_t, t)
 
         # --- GENERATOR UPDATE ---
         self.toggle_optimizer(optimizer_g)

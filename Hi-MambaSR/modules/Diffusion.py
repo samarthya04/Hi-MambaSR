@@ -82,6 +82,13 @@ class Diffusion:
             self.beta = 1.0 - (self.alpha_bar / self.alpha_bar_prev)
             self.beta = np.clip(self.beta, 0.0, 0.999)
             
+            # Store the training-equivalent timestep sequence for validation embeddings
+            self.seq_torch = torch.from_numpy(seq).long()
+        
+        if timesteps == self.train_timesteps:
+            # Training sequence is just [0, 1, ..., train_timesteps-1]
+            self.seq_torch = torch.arange(self.train_timesteps).long()
+            
         self.alpha = 1.0 - self.beta
         
         # Pre-compute coefficients for the reverse SDE to minimize runtime overhead
@@ -182,8 +189,13 @@ class Diffusion:
         for i in reversed(range(self.timesteps)):
             t = torch.full((sample_size[0],), i, device=device, dtype=torch.long)
             
+            # Sync with device if needed (first iteration)
+            if i == self.timesteps - 1:
+                self._seq_device = self.seq_torch.to(device)
+            
             # Predict x_0 latent via Hi-MambaSR
-            pred_x_0 = model(lr_latent, x_t, ab_cache[t])
+            # Pass training-equivalent integer timestep for correct embedding
+            pred_x_0 = model(lr_latent, x_t, self._seq_device[t])
             
             if i > 0:
                 if self.posterior_type == "ddim":

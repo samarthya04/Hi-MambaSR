@@ -39,8 +39,8 @@ class FaultTolerantWandbLogger(WandbLogger):
     cooldown-based reconnection strategy.
     """
 
-    MAX_WARNINGS = 5
-    RECONNECT_INTERVAL = 500  # Step-wise cooldown before reconnection attempt
+    MAX_WARNINGS = 50
+    RECONNECT_INTERVAL = 1000  # Step-wise cooldown before reconnection attempt
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -181,6 +181,10 @@ def main(cfg) -> None:
             edge_boost=ft_cfg.get('edge_boost', 1.15),
             fft_boost=ft_cfg.get('fft_boost', 1.15),
             min_delta=ft_cfg.get('min_delta', 1e-4),
+            w_lpips=ft_cfg.get('w_lpips', 1.0),
+            w_psnr=ft_cfg.get('w_psnr', 0.01),
+            w_ssim=ft_cfg.get('w_ssim', 0.5),
+            w_color=ft_cfg.get('w_color', 0.1),
         )
         callbacks.append(finetune_cb)
         log.info(
