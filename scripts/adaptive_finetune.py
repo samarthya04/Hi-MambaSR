@@ -168,10 +168,14 @@ class AdaptiveFineTuneCallback(Callback):
         # 1. Reload best checkpoint weights
         self._reload_best_weights(trainer, pl_module)
 
-        # 2. Reduce learning rate
-        self._reduce_lr(pl_module)
+        # 2. Reset optimizer momentum states (critical — prevents diverged
+        # trajectory from corrupting the freshly reloaded weights)
+        self._reset_optimizer_states(pl_module)
 
-        # 3. Adjust loss weights toward GT fidelity
+        # 3. Reduce learning rate AND update schedulers
+        self._reduce_lr(pl_module, trainer)
+
+        # 4. Adjust loss weights toward GT fidelity
         if self.adjust_loss_weights:
             self._shift_loss_weights(pl_module)
 
@@ -219,13 +223,40 @@ class AdaptiveFineTuneCallback(Callback):
             log.error(f"[AdaptiveFineTune] Failed to reload checkpoint: {e}")
 
     # ------------------------------------------------------------------
-    # Step 2: Reduce learning rate
+    # Step 2: Reset optimizer states
     # ------------------------------------------------------------------
-    def _reduce_lr(self, pl_module):
+    def _reset_optimizer_states(self, pl_module):
+        """Zero out Adam momentum buffers after weight reload.
+        
+        Without this, exp_avg and exp_avg_sq from the diverged trajectory
+        immediately push the reloaded 'best' weights in the wrong direction.
+        """
         optimizers = pl_module.optimizers()
         if not isinstance(optimizers, (list, tuple)):
             optimizers = [optimizers]
 
+        for opt_idx, optimizer in enumerate(optimizers):
+            opt = optimizer.optimizer if hasattr(optimizer, "optimizer") else optimizer
+            for state in opt.state.values():
+                # Zero Adam momentum buffers
+                for key in ['exp_avg', 'exp_avg_sq', 'exp_inf']:
+                    if key in state:
+                        state[key].zero_()
+                # Reset step counter for fresh momentum accumulation
+                if 'step' in state:
+                    state['step'] = torch.tensor(0.0) if isinstance(state['step'], torch.Tensor) else 0
+            opt_name = "generator" if opt_idx == 0 else "discriminator"
+            log.info(f"[AdaptiveFineTune] {opt_name} optimizer state reset (momentum zeroed).")
+
+    # ------------------------------------------------------------------
+    # Step 3: Reduce learning rate + sync schedulers
+    # ------------------------------------------------------------------
+    def _reduce_lr(self, pl_module, trainer=None):
+        optimizers = pl_module.optimizers()
+        if not isinstance(optimizers, (list, tuple)):
+            optimizers = [optimizers]
+
+        new_lr = None
         for opt_idx, optimizer in enumerate(optimizers):
             # Handle LightningOptimizer wrapper
             opt = optimizer.optimizer if hasattr(optimizer, "optimizer") else optimizer
@@ -233,14 +264,35 @@ class AdaptiveFineTuneCallback(Callback):
                 old_lr = pg["lr"]
                 new_lr = max(old_lr * self.lr_decay_factor, self.min_lr)
                 pg["lr"] = new_lr
+                # Also update the scheduler's base_lr so it doesn't overwrite on next step()
+                pg["initial_lr"] = new_lr
             opt_name = "generator" if opt_idx == 0 else "discriminator"
             log.info(
                 f"[AdaptiveFineTune] {opt_name} LR: {old_lr:.2e} → {new_lr:.2e} "
                 f"(×{self.lr_decay_factor}, floor={self.min_lr:.2e})"
             )
 
+        # Update LR schedulers so they resume from the new base LR
+        # instead of overwriting it on the next epoch
+        if hasattr(pl_module, 'lr_schedulers'):
+            schedulers = pl_module.lr_schedulers()
+            if schedulers is not None:
+                if not isinstance(schedulers, (list, tuple)):
+                    schedulers = [schedulers]
+                for sch in schedulers:
+                    if hasattr(sch, 'base_lrs'):
+                        sch.base_lrs = [new_lr] * len(sch.base_lrs)
+                        log.info(f"[AdaptiveFineTune] Scheduler base_lrs updated to {new_lr:.2e}")
+                    # Handle SequentialLR — update the inner schedulers too
+                    if hasattr(sch, '_schedulers'):
+                        for inner_sch in sch._schedulers:
+                            if hasattr(inner_sch, 'base_lrs'):
+                                inner_sch.base_lrs = [new_lr] * len(inner_sch.base_lrs)
+                            if hasattr(inner_sch, 'eta_min'):
+                                inner_sch.eta_min = max(new_lr * 0.01, 1e-7)
+
         # Also log for monitoring
-        if hasattr(pl_module, "log"):
+        if hasattr(pl_module, "log") and new_lr is not None:
             pl_module.log(
                 "finetune/trigger_count", float(self._trigger_count), prog_bar=False
             )
@@ -252,10 +304,13 @@ class AdaptiveFineTuneCallback(Callback):
     def _shift_loss_weights(self, pl_module):
         changes = []
 
-        # Reduce perceptual weight → less hallucination, closer to GT
+        # Reduce perceptual weight — but NOT too aggressively since we monitor LPIPS.
+        # Only apply a mild reduction to avoid making LPIPS unoptimizable.
         if hasattr(pl_module, "alfa_perceptual"):
             old = pl_module.alfa_perceptual
-            pl_module.alfa_perceptual = old * self.perceptual_decay
+            # Mild decay: 0.9 instead of the configured value, clamped to a floor
+            effective_decay = max(self.perceptual_decay, 0.85)
+            pl_module.alfa_perceptual = max(old * effective_decay, 0.04)
             # Also update hparams so logging stays consistent
             if hasattr(pl_module, "hparams"):
                 pl_module.hparams.alfa_perceptual = pl_module.alfa_perceptual

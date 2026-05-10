@@ -8,9 +8,6 @@ This script manages the lifecycle of the Hi-MambaSR model, including:
 """
 
 import os
-# Mitigation for asynchronous logging overhead in high-throughput training
-os.environ.setdefault("WANDB_START_METHOD", "thread")
-
 import hydra
 import torch
 import logging
@@ -109,14 +106,18 @@ def main(cfg) -> None:
     config_dict = OmegaConf.to_container(cfg, resolve=True)
     
     # Initialize Research Logger (Fault-Tolerant WandB)
+    log_version = final_model_path.split("/")[-1]
+    csv_log_dir = os.path.join("logs", "csv_logs", log_version)
+    os.makedirs(csv_log_dir, exist_ok=True)
+    
     logger = FaultTolerantWandbLogger(
         project=cfg.wandb.project,
         entity=cfg.wandb.entity,
-        name=final_model_path.split("/")[-1],
+        name=log_version,
         config=config_dict,
         save_dir="logs",
     )
-    csv_logger = CSVLogger(save_dir="logs", name="csv_logs", version=final_model_path.split("/")[-1])
+    csv_logger = CSVLogger(save_dir="logs", name="csv_logs", version=log_version)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     

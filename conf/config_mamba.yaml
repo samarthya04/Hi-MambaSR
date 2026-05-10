@@ -18,13 +18,13 @@ use_perceptual_loss: true
 
 model:
   name: 'Hi-MambaSR'
-  lr: 2e-4                      # Higher initial LR for fresh Mamba2 training
-  alfa_perceptual: 0.1           # Reduced from 0.3 — VGG was dominating total loss (~46%)
-  alfa_adv: 0.02                 # Increased from 5e-3 — D collapse (d_loss→0) starved G of adversarial gradient
-  alfa_color: 0.2                # Increased from 0.1 — outputs had severe color casts
-  alfa_edge: 0.05                # Sobel edge preservation
-  alfa_lat_reg: 5e-4             # Soft latent regularization
-  alfa_fft: 0.05                 # FFT frequency loss weight
+  lr: 9.33e-05                      # Updated: Stage 1 Fine-Tuning (was 2e-4)
+  alfa_perceptual: 0.08           # Reset to optimal value (was drifted to 0.0512 by fine-tuning)
+  alfa_adv: 0.02
+  alfa_color: 0.25                # Reset to optimal value (was drifted to 0.3906)
+  alfa_edge: 0.0575               # Reset to optimal value (was drifted to 0.076)
+  alfa_lat_reg: 5e-4
+  alfa_fft: 0.0575                # Reset to optimal value (was drifted to 0.076)
   ema_decay: 0.999
   r1_gamma: 10.0                 # R1 gradient penalty weight (StyleGAN2) — prevents D mode collapse
   d_train_ratio: 2               # Train D every 2nd step (50% of G's updates)
@@ -36,16 +36,16 @@ trainer:
   max_steps: -1
   check_val_every_n_epoch: 3     # Validate every 3 epochs to reduce overhead
   limit_val_batches: 0.1         # Light validation pass for faster epochs
-  log_every_n_steps: 25          # Reduce logging overhead
+  log_every_n_steps: 50          # Reduce logging overhead
   precision: 'bf16-mixed'       
   accumulate_grad_batches: 8     # Effective batch = 2 × 8 = 16
   gradient_clip_val: 1.0         
-  every_n_train_steps: 2000
+  every_n_train_steps: 500
   accelerator: 'gpu' 
   devices: 1
   benchmark: true
   optimizer_8bit: true            # 8-bit Adam: ~75% optimizer state savings
-  resume_from_checkpoint: 'models/checkpoints/last-v2.ckpt'  # Resume from epoch 7 (step ~80K) with D regularization fixes
+  resume_from_checkpoint: 'models/checkpoints/Hi-MambaSR-23-48602.ckpt'  # Resume from best LPIPS (0.5991) at epoch 23
   
 dataset:
   name: 'celeb'               
@@ -115,7 +115,7 @@ finetune:
   enabled: true                    # Toggle adaptive fine-tuning on/off
   monitor: 'val_LPIPS'             # Metric to watch (must match checkpoint monitor)
   mode: 'min'                      # 'min' for LPIPS (lower=better), 'max' for PSNR
-  patience: 3                      # Consecutive non-improving val checks before trigger
+  patience: 4                      # Consecutive non-improving val checks before trigger
   lr_decay_factor: 0.5             # Multiply LR by this on each trigger
   min_lr: 1.0e-6                   # Floor LR — fine-tuning won't go below this
   max_triggers: 3                  # Max number of fine-tuning triggers per run

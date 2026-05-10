@@ -88,8 +88,21 @@ class Diffusion:
         self.sqrt_alpha_bar = np.sqrt(self.alpha_bar)
         self.sqrt_one_minus_alpha_bar = np.sqrt(1.0 - self.alpha_bar)
         
-        # Torch caching for training-step efficiency
+        # Pre-cache ALL schedule tensors to avoid NumPy→Torch conversion every step
         self.alpha_bars_torch = torch.from_numpy(self.alpha_bar).float()
+        self._sqrt_ab_torch = torch.from_numpy(self.sqrt_alpha_bar).float()
+        self._sqrt_om_ab_torch = torch.from_numpy(self.sqrt_one_minus_alpha_bar).float()
+        
+        # Device cache: will be populated on first use to avoid repeated .to(device)
+        self._cached_device = None
+
+    def _ensure_device_cache(self, device: torch.device) -> None:
+        """Move pre-computed schedule tensors to the target device once."""
+        if self._cached_device != device:
+            self._sqrt_ab_device = self._sqrt_ab_torch.to(device)
+            self._sqrt_om_ab_device = self._sqrt_om_ab_torch.to(device)
+            self._alpha_bars_device = self.alpha_bars_torch.to(device)
+            self._cached_device = device
 
     def forward(
         self, x_0: torch.Tensor, t: torch.Tensor, epsilon: Optional[torch.Tensor] = None
@@ -101,8 +114,9 @@ class Diffusion:
         if epsilon is None:
             epsilon = torch.randn_like(x_0)
 
-        sqrt_ab = self._extract(self.sqrt_alpha_bar, t, x_0.shape)
-        sqrt_om_ab = self._extract(self.sqrt_one_minus_alpha_bar, t, x_0.shape)
+        self._ensure_device_cache(x_0.device)
+        sqrt_ab = self._extract_cached(self._sqrt_ab_device, t, x_0.shape)
+        sqrt_om_ab = self._extract_cached(self._sqrt_om_ab_device, t, x_0.shape)
         
         return sqrt_ab * x_0 + sqrt_om_ab * epsilon
 
@@ -181,8 +195,13 @@ class Diffusion:
                 
         return x_t.detach()
 
+    def _extract_cached(self, factors_tensor: torch.Tensor, t: torch.Tensor, shape: torch.Size) -> torch.Tensor:
+        """Extracts schedule factors from pre-cached GPU tensors (zero-allocation)."""
+        out = factors_tensor[t]
+        return out.view(t.shape[0], *((1,) * (len(shape) - 1)))
+
     def _extract(self, factors: np.ndarray, t: torch.Tensor, shape: torch.Size) -> torch.Tensor:
-        """Extracts schedule factors for a batch of timesteps and reshapes for broadcasting."""
+        """Legacy: Extracts schedule factors for a batch of timesteps (used by sampling loop)."""
         out = torch.from_numpy(factors).to(t.device)[t].float()
         return out.view(t.shape[0], *((1,) * (len(shape) - 1)))
 
