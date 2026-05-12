@@ -198,6 +198,10 @@ def generate_visual_comparison(model, test_loader, device, num_samples=4):
             hr_img = batch["hr"].to(device).float()
             sr_img = model(lr_img).float()
             
+            # Match dimensions if needed (VAE padding/stride effects)
+            if sr_img.shape != hr_img.shape:
+                sr_img = torch.nn.functional.interpolate(sr_img, size=hr_img.shape[2:], mode='bicubic', align_corners=False)
+            
             samples_lr.append(lr_img[0])
             samples_sr.append(sr_img[0])
             samples_hr.append(hr_img[0])
