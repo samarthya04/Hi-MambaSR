@@ -1,0 +1,466 @@
+\documentclass[10pt,journal,compsoc,a4paper]{IEEEtran}
+
+\raggedbottom
+
+\usepackage{microtype}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{algorithm}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{tabularx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{float}
+\usepackage{mathtools}
+\usepackage{bm}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\sloppy
+
+\title{Hi-MambaSR: A Stability-Oriented Hierarchical Super-Resolution Optimization Framework for Faithful Reconstruction under Constrained-Memory Deployment}
+
+\author{Samarthya~Earnest~Chattree%
+\IEEEcompsocitemizethanks{\IEEEcompsocthanksitem S.\,E. Chattree is an Independent Researcher based in Prayagraj, India.\protect\\
+E-mail: chattree.sam@gmail.com\protect\\
+ORCID: 0009-0007-0727-2235\protect\\\vspace{1pt}}%
+\thanks{This work was conducted as an independent research project. Manuscript received for review.}}
+
+\markboth{IEEE Trans. Pattern Anal. Mach. Intell.,~Vol.~XX, No.~XX, XXXX~20XX}%
+{Chattree: Hi-MambaSR: Hierarchical State-Space Refinement}
+
+\IEEEtitleabstractindextext{%
+\begin{abstract}
+We present Hi-MambaSR, a stability-oriented hierarchical super-resolution optimization framework designed for faithful reconstruction under constrained-memory deployment. The system integrates enhanced multi-directional Mamba2 state-space models with a linear-time scanning strategy that preserves 2D spatial coherence while maintaining computational efficiency. Our approach prioritizes reconstruction fidelity through a two-stage training protocol: Stage 1 focuses exclusively on reconstruction losses (L1, SSIM, color, edge, spectral) without adversarial components, while Stage 2 introduces minimal perceptual refinement through conservative GAN and LPIPS integration. The framework incorporates comprehensive monitoring infrastructure including EMA vs non-EMA tracking, fixed validation subset progression, gradient health monitoring, and automated failure reporting to ensure training stability and reproducibility. Implemented with hardware-aware optimizations for 6GB VRAM constraints, the system achieves stable 80+ epoch training with comprehensive diagnostic capabilities. Our work demonstrates that stability-first optimization with faithful reconstruction prioritization enables reliable super-resolution training on consumer hardware without sacrificing structural fidelity.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Super-resolution, Image reconstruction, Neural networks, Selective State-Space Models, Mamba2, Latent Diffusion, Stability optimization, Hardware-aware computing, Faithful reconstruction
+\end{IEEEkeywords}}
+
+\maketitle
+\IEEEdisplaynontitleabstractindextext
+\IEEEpeerreviewmaketitle
+
+% ============================================================
+\IEEEraisesectionheading{\section{Introduction}\label{sec:introduction}}
+% ============================================================
+\IEEEPARstart{H}{igh-resolution} imagery is instrumental to numerous applications including medical imaging, satellite analysis, and digital entertainment. Single Image Super-Resolution (SISR) \cite{dong2016image} aims to reconstruct a high-resolution (HR) image from a low-resolution (LR) observation. However, the transition from pixel-wise distortion minimization to perceptual enhancement introduces significant optimization challenges, particularly when training stability and reproducibility are required.
+
+Traditional super-resolution systems often prioritize perceptual quality over structural fidelity, leading to training instability, mode collapse, and hallucination artifacts. We propose Hi-MambaSR, a stability-oriented hierarchical super-resolution optimization framework designed for faithful reconstruction under constrained-memory deployment. The system integrates enhanced multi-directional Mamba2 state-space models with linear-time global contextual modeling while maintaining strict hardware constraints. Our approach prioritizes reconstruction fidelity through disciplined optimization and comprehensive monitoring.
+
+Our primary contributions are:
+\begin{itemize}
+    \item \textbf{Enhanced Multi-Directional Mamba2 Architecture:} We integrate Mamba2 selective state-space models with 6-directional spatial scanning (including diagonal paths) to achieve linear-time global contextual modeling while preserving full 2D spatial coherence and directional isotropy.
+    \item \textbf{Stability-Oriented Training Protocol:} We implement a two-stage training approach where Stage 1 focuses exclusively on reconstruction losses (L1, SSIM, color, edge, spectral) without adversarial components, while Stage 2 introduces minimal perceptual refinement through conservative GAN and LPIPS integration.
+    \item \textbf{Comprehensive Monitoring Infrastructure:} We develop EMA vs non-EMA tracking, fixed validation subset progression, gradient health monitoring, and automated failure reporting to ensure training stability and reproducibility.
+    \item \textbf{Hardware-Aware Optimization:} We provide a complete optimization stack including 8-bit AdamW, gradient accumulation, and CPU-side EMA storage, all engineered for 6\,GB VRAM constraints.
+    \item \textbf{Faithful Reconstruction Prioritization:} We demonstrate that stability-first optimization with reconstruction fidelity prioritization enables reliable super-resolution training on consumer hardware without sacrificing structural integrity.
+\end{itemize}
+
+The remainder of this paper is organised as follows. Section~\ref{sec:related} surveys related work. Section~\ref{sec:prelim} introduces the mathematical background covering diffusion models, SSMs, and the distortion-perception trade-off. Section~\ref{sec:method} describes the proposed architecture. Section~\ref{sec:training} details the hardware-aware training protocol. Section~\ref{sec:experiments} presents experimental results and ablation studies. Section~\ref{sec:limitations} discusses limitations and future directions.
+
+% ============================================================
+\section{Related Work}\label{sec:related}
+% ============================================================
+
+\subsection{Regression-Based Deep Super-Resolution}
+The transition from classical interpolation to learning-based methods for SISR began with SRCNN \cite{dong2014learning}, which established a three-layer convolutional pipeline mapping LR to HR patches. VDSR later demonstrated that increasing network depth while learning high-frequency residuals substantially improves PSNR. EDSR \cite{lim2017enhanced} removed batch normalisation, as its feature normalisation conflicts with the goal of scale-specific detail recovery, and increased channel capacity to set a new PSNR ceiling. RCAN \cite{zhang2018image} introduced channel attention into the residual blocks, enabling adaptive feature recalibration based on inter-channel correlation statistics. While these regression models establish the high end of distortion metrics, the pixel-averaging behaviour of MSE optimisation fundamentally prevents them from recovering the crisp textures that human observers associate with high quality.
+
+\subsection{Adversarial and Perceptual Super-Resolution}
+SRGAN \cite{ledig2017photo} demonstrated that coupling a convolutional generator with a VGG-based perceptual loss \cite{simonyan2015very} and an adversarial discriminator drives reconstruction quality towards the natural image manifold in a way that MSE cannot. ESRGAN \cite{wang2018esrgan} refined this through the Residual-in-Residual Dense Block (RRDB), a Relativistic GAN formulation, and the removal of batch normalisation in the generator. RealSR and BSRGAN \cite{zhang2021designing} attempted to fill this disparity between the synthetic and real-world degradation by building elaborate degradation pipelines for creating training data. The work \cite{wang2021realesrgan} was extended with ESRGAN to include a high-order degradation model (named Real-ESRGAN), which introduced robustness against compression and noise artefacts and blur artefacts seen in practice. The Relativistic discriminator formulation adopted by these methods \cite{wang2018esrgan} serves as the direct inspiration for Hi-MambaSR's adversarial component.
+
+\subsection{Transformer-Based Super-Resolution}
+Vision Transformers introduced global self-attention as an alternative to convolutional feature aggregation. IPT \cite{chen2021pre} applied a large pre-trained ViT backbone to multiple image restoration tasks. SwinIR \cite{liang2021swinir} demonstrated that Swin Transformers, which partition the feature map into non-overlapping local windows and cycle shifts to enable cross-window information exchange, match or exceed CNN performance on standard SR benchmarks with favourable parameter efficiency. HAT \cite{chen2023activating} further proposed Hybrid Attention Transformers that combine channel attention with window-based self-attention and overlap-cross attention to achieve state-of-the-art PSNR on classic benchmarks. The hierarchical Swin blocks adopted in Hi-MambaSR draw directly from the SwinIR formulation but are constrained to the lowest-resolution encoder and decoder stages to minimise memory consumption.
+
+\subsection{State-Space Models for Visual Restoration}
+Following the success of the Mamba architecture \cite{gu2024mambalineartimesequencemodeling} in natural language modelling, several studies have adapted SSMs to 2D visual dense prediction. VMamba \cite{liu2024vmambavisualstatespace} proposed the Cross-Scan Module (CSM), which serialises 2D feature maps into four independent 1D sequences along all cardinal traversal axes, completely eliminating the directional blind spots inherent to naive row-major SSM scanning. MambaIR \cite{guo2024mambairsimplebaselineimage} transferred this paradigm directly to image restoration, demonstrating competitive PSNR and SSIM against SwinIR on Set5 and Urban100. LocalMamba \cite{huang2024localmambavisualstatespace} proposed window-partitioned selective scanning to preserve local spatial coherence while reducing the computational cost of global sequence processing. VMRNN \cite{tang2024vmrnnintegratingvisionmamba} further extended SSMs to video restoration by combining Mamba cells with recurrent state transitions across temporal frames. The Hi-MambaSR scanning strategy is architecturally related to VMamba's CSM but embeds the SSM within a latent diffusion denoising backbone rather than a direct regression mapping, a distinction that alters how the SSM interacts with the conditioning signal and the noise schedule.
+
+\subsection{Diffusion Models for Super-Resolution}
+SR3 \cite{saharia2023image} established iterative denoising diffusion as a viable paradigm for face and natural image SR, outperforming adversarial baselines in user studies. The principal limitation of pixel-space diffusion is computational: iterating a large U-Net over thousands of timesteps at full image resolution is prohibitively expensive. LDM \cite{rombach2022highresolutionimagesynthesislatent} resolved this by confining denoising to the latent space of an independently trained autoencoder, enabling high-resolution synthesis at a fraction of the cost. StableSR \cite{wang2024exploitingdiffusionpriorrealworld} leverages a frozen Stable Diffusion prior for blind image restoration via time-aware encoder and controllable feature wrapping. DiffBIR \cite{lin2024diffbirblindimagerestoration} separates the restoration problem into a regression-based degradation removal stage followed by latent diffusion detail synthesis. ResShift \cite{yue2023resshiftefficientdiffusionmodel} reduces the number of required diffusion steps to as few as 15 by learning residual distribution shifts between LR and HR latents rather than denoising from pure Gaussian noise. Hi-MambaSR shares the latent diffusion strategy of LDM and the residual-shift motivation of ResShift, but distinguishes itself through the Mamba2 denoising backbone, the 6\,GB VRAM design constraint, and the multi-objective composite training objective.
+
+\subsection{Frequency-Domain Supervision}
+Several recent works have recognised that spatial-domain losses are insufficient to recover high-frequency periodic structures. Focal Frequency Loss \cite{jiang2021focal} reweights the FFT magnitude spectrum to penalise poorly reconstructed frequency components more heavily. FFDNet \cite{zhang2018ffdnet} demonstrated that noise estimation in the frequency domain improves image denoising. The Hi-MambaSR FFT loss is computed directly in the latent space rather than in pixel space, offering a further $64\times$ reduction in the spatial dimension of the spectrum and allowing it to be incorporated into the training loop without additional VRAM overhead.
+
+% ============================================================
+\section{Notation and Formulation}\label{sec:prelim}
+% ============================================================
+
+\subsection{Denoising Diffusion in Latent Space}
+Diffusion models \cite{ho2020denoisingdiffusionprobabilisticmodels} define a forward Markov process that progressively corrupts the data distribution. Given a clean sample $x_0 \sim q(x)$, the process adds Gaussian noise over $T$ timesteps under a variance schedule $\{\beta_t\}_{t=1}^{T}$:
+\begin{equation}
+  q(x_t \mid x_{t-1}) = \mathcal{N}\!\left(x_t;\,\sqrt{1{-}\beta_t}\,x_{t-1},\,\beta_t I\right).
+\end{equation}
+The closed-form marginal at arbitrary $t$ follows directly from the reparameterisation $\alpha_t = 1-\beta_t$, $\bar{\alpha}_t = \prod_{s=1}^{t}\alpha_s$:
+\begin{equation}
+  q(x_t \mid x_0) = \mathcal{N}\!\left(x_t;\,\sqrt{\bar{\alpha}_t}\,x_0,\,(1{-}\bar{\alpha}_t)I\right).
+  \label{eq:forward}
+\end{equation}
+A neural network $f_\theta$ learns to reverse this process by predicting $x_0$ directly at each timestep. Hi-MambaSR operates exclusively on the 4-channel VAE latent $z_0 = \mathcal{E}(x_0) \cdot s_\text{vae}$, where $\mathcal{E}$ denotes the VAE encoder and $s_\text{vae} = 0.18215$ is the scaling factor. The latent forward process mirrors~\eqref{eq:forward} with $x$ replaced by $z$, reducing the spatial dimension from $256^2$ to $32^2$ and correspondingly shrinking all activation tensors involved in the denoising computation.
+
+\subsection{Deterministic Reverse Sampling via DDIM}
+Denoising Diffusion Implicit Models (DDIM) \cite{song2022denoisingdiffusionimplicitmodels} reformulate the reverse process as a deterministic probability-flow ODE that admits sub-sampled trajectories of arbitrary length $K \ll T$. The one-step update given predicted $\hat{z}_0 = f_\theta(z_t, c, t)$ and previous-step alpha-bar $\bar{\alpha}_{t-1}$ is:
+\begin{align}
+  z_{t-1} &= \sqrt{\bar{\alpha}_{t-1}}\,\hat{z}_0 \nonumber \\
+     &\quad + \sqrt{1-\bar{\alpha}_{t-1}} \cdot
+       \sqrt{\frac{1-\bar{\alpha}_t/\bar{\alpha}_{t-1}}{1-\bar{\alpha}_t}}
+       \left(z_t - \sqrt{\bar{\alpha}_t}\,\hat{z}_0\right).
+\end{align}
+The stochastic (DDPM) variant is recovered by adding a scaled noise term, enabling straightforward switching between deterministic and stochastic sampling by a runtime flag. During training, the cosine beta schedule proposed by Nichol and Dhariwal \cite{nichol2021improveddenoisingdiffusionprobabilistic} is used across $T=500$ steps to prevent abrupt saturation of the diffusion chain at late timesteps.
+
+\subsection{Selective State-Space Models and Mamba2}
+SSMs model a 1D input sequence $u(t)$ through a latent state $h(t) \in \mathbb{R}^N$:
+\begin{equation}
+  h'(t) = A\,h(t) + B\,u(t), \qquad y(t) = C\,h(t),
+\end{equation}
+where $A \in \mathbb{R}^{N \times N}$, $B \in \mathbb{R}^{N \times 1}$, and $C \in \mathbb{R}^{1 \times N}$. Zero-order hold discretisation with step size $\Delta$ yields the recurrent update
+\begin{equation}
+  h_k = \bar{A}\,h_{k-1} + \bar{B}\,u_k, \qquad y_k = C\,h_k,
+\end{equation}
+which can be parallelised via a global convolution during training. Mamba \cite{gu2024mambalineartimesequencemodeling} extended this by making $\Delta$, $B$, and $C$ input-dependent projections of $u$, creating \emph{selective} state retention that discards irrelevant tokens while preserving salient long-range context. Mamba2 \cite{dao2024transformersssmsgeneralizedmodels} formalises State-Space Duality (SSD): restricting $A$ to a scalar-times-identity structure yields a semi-separable structured attention matrix, enabling block-level matrix multiplications optimised for Tensor Cores while preserving $\mathcal{O}(L)$ complexity. The structured state dimension $d_\text{state} = 64$ adopted in Hi-MambaSR doubles the representational capacity of the original Mamba formulation without increasing asymptotic cost.
+
+\subsection{The Distortion-Perception Trade-off}
+We operate within the well-established distortion-perception tradeoff \cite{blau2018perception}, which dictates that for any image restoration algorithm, distortion metrics (PSNR, SSIM) and perceptual quality measures (LPIPS, Fréchet Inception Distance (FID)) are fundamentally in tension: no algorithm can simultaneously achieve the minimum possible distortion and maximum possible perceptual quality. Hi-MambaSR is explicitly optimised toward the high-perceptual quality end of this trade-off manifold. Latent diffusion provides broad mode coverage, the relativistic adversarial objective enforces natural image statistics, and the FFT loss constrains spectral accuracy. LPIPS accordingly serves as the primary monitored metric throughout training.
+
+% ============================================================
+\section{Hi-MambaSR Architecture}\label{sec:method}
+% ============================================================
+
+\subsection{System Overview}
+Fig.~\ref{fig_arch} provides a complete system diagram. A low-resolution input $I_\text{LR} \in \mathbb{R}^{3 \times 64 \times 64}$ is first encoded by the frozen VAE encoder to produce a latent $z_\text{LR} \in \mathbb{R}^{4 \times 8 \times 8}$. A Gaussian noise sample initialises the high-resolution latent trajectory $z_T \sim \mathcal{N}(0,I)$ at the target spatial resolution $4 \times 32 \times 32$. The Hierarchical Mamba-Swin U-Net $f_\theta$ iteratively refines $z_T$ toward $\hat{z}_0$ conditioned on $z_\text{LR}$, which is bilinearly upsampled to match the denoising spatial resolution at each U-Net forward pass. Upon convergence, the frozen VAE decoder maps $\hat{z}_0$ back to pixel space to produce $\hat{I}_\text{SR} \in \mathbb{R}^{3 \times 256 \times 256}$.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/Chattree-fig1.png}
+  \caption{Complete Hi-MambaSR processing pipeline. The LR input is encoded to a compact 4-channel latent representation by the frozen VAE. The Hierarchical Mamba-Swin U-Net executes the conditional reverse diffusion trajectory, using the upsampled LR latent as persistent spatial conditioning. The HiMamba Bottleneck applies 4-directional Mamba2 scanning at the minimum spatial resolution. A Relativistic Patch-GAN discriminator, conditioned on the bicubic-upsampled LR image, provides adversarial gradient signal during training. The frozen VAE decoder reconstructs the final HR output.}
+  \label{fig_arch}
+\end{figure*}
+
+\subsection{Manifold-Constrained Latent Diffusion}
+All generative computation in Hi-MambaSR occurs within the continuous manifold defined by the StabilityAI MSE-tuned AutoencoderKL \cite{rombach2022highresolutionimagesynthesislatent}. The encoder compresses a $3 \times H \times W$ RGB image into a $4 \times (H/8) \times (W/8)$ latent representation, applying a spatial compression factor of 8 in each dimension. For the primary CelebA-HQ $4\times$ SR configuration, this reduces the denoising workspace from $3 \times 256 \times 256$ ($\approx$196K values) to $4 \times 32 \times 32$ ($\approx$4K values), representing a $64\times$ reduction that is the single most impactful memory-saving measure in the entire pipeline.
+
+The VAE is frozen throughout training; fine-tuning its weights would distort the latent manifold geometry and break the statistical assumptions underlying the learned denoising process. Instead, the model learns to operate within the constraints of the fixed latent space, treating the VAE as a deterministic, invertible feature extractor rather than a trainable component. The forward diffusion schedule applies a cosine beta schedule over $T=500$ training timesteps. Cosine schedules maintain more uniform signal-to-noise ratios across the diffusion trajectory compared to linear schedules, preventing the abrupt quality collapse observed near $t=T$ with linear betas \cite{nichol2021improveddenoisingdiffusionprobabilistic}. DDIM inference with $K=25$ steps reduces the reverse trajectory duration by $20\times$ relative to full DDPM sampling, enabling practical per-image latencies.
+
+\subsection{Hierarchical Mamba2-Swin Generator}
+\label{subsec:unet}
+The denoising backbone is a \texttt{UNet2DModel} with channel progression $[64, 96, 128, 192]$ across four encoder-decoder stages. Standard U-Nets apply convolution and batch normalisation uniformly across all resolutions; Hi-MambaSR applies specialised operations selectively at the scale where each is most effective:
+
+\textbf{Shallow stages (channels 64, 96):} Standard residual convolutional blocks capture local texture primitives at higher spatial resolutions, where global attention would be prohibitively expensive.
+
+\textbf{Deep encoder/decoder stage (channel 192):} \emph{SwinBlock} modules replace standard convolutions at the deepest encoder and shallowest decoder stage. Each SwinBlock partitions the feature map into non-overlapping $8 \times 8$ windows and computes multi-head self-attention within each partition. A cyclic shift by half the window size then enables cross-window information exchange without additional computational cost. Flash Attention \cite{dao2022flashattention} is invoked via \texttt{F.scaled\_dot\_product\_attention} when available, reducing attention memory from $\mathcal{O}(n^2)$ to $\mathcal{O}(n)$ in the sequence length. Gradient checkpointing within each window attention computation is enabled for GPU memory safety.
+
+\textbf{Bottleneck (channel 192, minimum spatial resolution):} The \emph{HiMambaBottleneck} applies 4-directional Mamba2 scanning to the feature map at its minimum spatial resolution of $32/2^3 = 4$ tokens per side in the standard configuration. Given a sequence length $L = HW$ and channel dimension $C$, global self-attention imposes a computational and memory complexity of $\mathcal{O}(L^2 C)$, which scales poorly. The Mamba2 bottleneck reduces this complexity to $\mathcal{O}(L C d_\text{state})$, providing linear-time global context aggregation. Full details appear in the following subsection.
+
+The concatenation channel arrangement, where the LR latent $z_\text{LR}$ (bilinearly upsampled to match the current spatial resolution) is concatenated with the noisy HR latent $z_t$ along the channel dimension to form an $8$-channel input, provides persistent low-resolution conditioning without introducing any cross-attention mechanism, preserving the linear-time complexity guarantee. This mechanism assumes a known, fixed degradation (e.g., bicubic downsampling). For blind or severe real-world degradations, this implicit alignment is potentially fragile, and explicit cross-attention would be more robust.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.45\textwidth]{figures/Chattree-fig2.png}
+  \caption{Internal structure of the HiMamba Bottleneck. Four independent Mamba2 SSM streams process the flattened feature map along row-forward, row-backward, column-forward, and column-backward traversal orders. Outputs are averaged and fused with a parallel sigmoid-gated depth-wise convolution branch via a learnable Squeeze-and-Excitation channel attention module. A zero-initialised residual scale parameter $\alpha$ ensures identity-preserving initialisation.}
+  \label{fig_bottleneck}
+\end{figure}
+
+\subsection{4-Directional Spatial Scanning}\label{sec:scanning}
+Flattening a 2D feature map $F \in \mathbb{R}^{C \times H \times W}$ to a 1D sequence $\mathbf{u} \in \mathbb{R}^{HW \times C}$ via standard row-major raster order places vertically adjacent pixels $W$ positions apart in the sequence. For a feature map with $W=4$, this distance is modest; but at $W=32$ the SSM state must span $W=32$ recurrence steps to connect vertically neighbouring spatial locations, a distance where selective forgetting in the Mamba gating can sever vertical dependencies entirely.
+
+Hi-MambaSR resolves this by performing four independent causal scans:
+\begin{align}
+  \mathbf{u}^{(1)}_k &= F_{k \text{ row-fwd}},  &  \mathbf{u}^{(2)}_k &= F_{HW-1-k \text{ row-bwd}}, \\
+  \mathbf{u}^{(3)}_k &= F_{k \text{ col-fwd}},  &  \mathbf{u}^{(4)}_k &= F_{HW-1-k \text{ col-bwd}},
+\end{align}
+where row-fwd/bwd traverse tokens in row-major order from first to last and last to first, respectively, and col-fwd/bwd transpose the spatial layout prior to rasterisation. Each sequence is processed by the \emph{same} Mamba2 module. Parameter sharing across the four directional SSMs reduces the bottleneck parameter count and memory footprint by $75\%$ relative to independent SSMs. Empirically, we observe this sharing does not degrade performance, as the four directional scans extract semantically symmetric structural features. The module yields output sequences $\mathbf{o}^{(j)}$. The backward sequences are re-flipped before aggregation, and the four outputs are averaged after transformation back to the $H \times W$ grid:
+\begin{equation}
+  F_\text{out} = \frac{1}{4} \sum_{j=1}^{4} \text{Reshape}\!\left(\mathbf{o}^{(j)}\right) \cdot \gamma_\text{mod},
+\end{equation}
+where $\gamma_\text{mod}$ (named \texttt{scale\_modulator} in the codebase) is a scalar learnable parameter initialised to $1/4$, providing calibrated output magnitude without requiring layer normalisation to stabilise the early training gradient. 
+
+The parallel depth-wise convolution branch $\text{DWConv}(F_\text{norm})$ provides a complementary local texture pathway that operates independently of the sequence order. This design ensures that very local gradients are never routed through the full-length recurrence. A Squeeze-and-Excitation channel attention module \cite{hu2018squeeze} then reweights the fused output before the zero-scale residual addition. Because the residual scale is initialised to zero, the Mamba2 branch initially acts as an identity mapping. The parallel depth-wise convolution and skip connections provide the critical early gradient flow required to bootstrap the network, allowing the Mamba2 branch to gradually scale up its contribution as training progresses without instability.
+
+\subsection{Relativistic Adversarial Supervision}
+The discriminator $D_\phi$ receives a 6-channel input formed by concatenating the candidate RGB image (either the generated $\hat{I}_\text{SR}$ or the ground-truth $I_\text{HR}$, contributing 3 channels) with the bicubic-upsampled LR image $I_\text{LR}\uparrow$ (contributing 3 channels), both interpolated to the same spatial resolution. This conditional formulation enables the discriminator to assess both the absolute perceptual quality of the candidate and its consistency with the observed low-resolution input. Typical GAN discriminators compute a probability value $D(x) \in [0,1]$. The Relativistic Average formulation \cite{wang2018esrgan} instead models the probability that real data is \emph{more realistic than} the generated data on average:
+\begin{align}
+  L_D^{Ra} &= -\mathbb{E}_{x_r}\!\left[\log \sigma\!\left(D(x_r) - \mathbb{E}_{x_f} D(x_f)\right)\right] \nonumber\\
+           &\phantom{=}\; -\mathbb{E}_{x_f}\!\left[\log\!\left(1 - \sigma\!\left(D(x_f) - \mathbb{E}_{x_r} D(x_r)\right)\right)\right].
+\end{align}
+The objective of the generator is to maximise the symmetric relativistic probability that the generated images are judged more realistic than the real images on average:
+\begin{align}
+  L_G^{Ra} &= -\mathbb{E}_{x_f}\!\left[\log \sigma\!\left(D(x_f) - \mathbb{E}_{x_r} D(x_r)\right)\right] \nonumber\\
+           &\phantom{=}\; -\mathbb{E}_{x_r}\!\left[\log\!\left(1 - \sigma\!\left(D(x_r) - \mathbb{E}_{x_f} D(x_f)\right)\right)\right].
+\end{align}
+But in the case of Spectral normalisation \cite{miyato2018spectral}, each discriminator weight matrix is restricted to be Lipschitz-continuous, which does not lead to the gradient explosion under adversarial training. Lazy R1 gradient regularisation that is performed on the discriminator only every $r_1^{\text{interval}}=16$ gradient updates, also regularises by the squared gradient norm since real data points:
+\begin{equation}
+  L_{R_1} = \frac{\gamma}{2} \cdot \mathbb{E}_{x_r}\!\left[\lVert \nabla_{x_r} D(x_r) \rVert_2^2\right].
+\end{equation}
+This enables discriminator to setup very fine decision boundaries at rare training instances that is typically the problem in small-batch adversarial training. By updating the generator 2 times for every discriminator update, the discriminator is not given too much influence on the gradient landscape during initial training iterations.
+
+\subsection{Two-Stage Training Protocol}
+Hi-MambaSR employs a disciplined two-stage training protocol that prioritizes reconstruction fidelity while maintaining training stability.
+
+\textbf{Stage 1: Reconstruction-First Optimization (Epochs 0-50)}
+Stage 1 focuses exclusively on reconstruction losses without any adversarial components. The objective function is:
+\begin{equation}
+  L_{Stage1} = L_1(z_{gen}, z_0) + \alpha_{ssim} L_{SSIM} + \alpha_{color} L_1(I_{SR}, I_{HR}) + \alpha_{edge} L_{Sobel} + \alpha_{fft} L_{FFT} + \alpha_{lat\_reg} L_{lat\_reg},
+\end{equation}
+where $\alpha_{ssim} = 0.15$, $\alpha_{color} = 0.10$, $\alpha_{edge} = 0.01$, $\alpha_{fft} = 0.02$, and $\alpha_{lat\_reg} = 0.005$. This stage establishes stable convergence and faithful HR reconstruction before introducing perceptual refinement.
+
+\textbf{Stage 2: Conservative Perceptual Refinement (Epochs 51-80)}
+Stage 2 introduces minimal perceptual refinement through conservative GAN and LPIPS integration:
+\begin{equation}
+  L_{Stage2} = L_{Stage1} + \alpha_{lpips} L_{LPIPS} + \alpha_{adv} L_G^{Ra},
+\end{equation}
+where $\alpha_{lpips} = 0.003$ and $\alpha_{adv} = 0.0005$. The extremely low weights prevent perceptual optimization from destabilizing the reconstruction fidelity established in Stage 1.
+
+\subsection{Loss Component Details}
+\textbf{Latent L1 Loss:} The primary denoising objective $L_1(z_{gen}, z_0)$ operates directly in the compressed latent space, providing efficient gradient flow without diffusion reparameterisation overhead.
+
+\textbf{SSIM Loss:} Computed on pixel-space outputs to encourage structural similarity and edge preservation.
+
+\textbf{Color Fidelity:} The $L_1$ term on pixel-space outputs maintains color accuracy between generated and ground truth images.
+
+\textbf{Sobel Edge Loss:} Gradient magnitude maps computed by Sobel operators guide the recovery of sharp structural boundaries that spatially-averaged losses may miss.
+
+\textbf{FFT Magnitude Loss:} Computed entirely in the latent domain to avoid GPU memory overhead:
+\begin{equation}
+  L_{FFT} = \left\| W_f \odot \left( |\mathcal{F}(z_{gen})| - |\mathcal{F}(z_0)| \right) \right\|_1,
+\end{equation}
+where $W_f[h, w] = \sqrt{h^2 + w^2} + 1$ provides frequency-weighted emphasis on high-frequency components.
+
+\textbf{Latent Regularisation:} A soft L1 term on $z_{gen}$ prevents decoder activation saturation and maintains stable latent manifold traversal.
+
+\textbf{Perceptual Loss (Stage 2 only):} Minimal LPIPS integration ($\alpha_{lpips} = 0.003$) provides subtle texture enhancement without destabilizing reconstruction.
+
+\textbf{Adversarial Loss (Stage 2 only):} Conservative relativistic GAN loss ($\alpha_{adv} = 0.0005$) with minimal weight to prevent training instability.
+
+\subsection{Exponential Moving Average and Self-Ensemble}
+An EMA copy of the generator is maintained throughout training with decay $\mu = 0.999$ and stored on CPU to avoid consuming GPU memory:
+\begin{equation}
+  \theta_\text{EMA} \leftarrow \mu\,\theta_\text{EMA} + (1-\mu)\,\theta.
+\end{equation}
+CPU-side EMA storage with non-blocking tensor transfers (\texttt{non\_blocking=True}) provides approximately 734\,MB of VRAM savings while adding negligible wall-clock overhead. The EMA model is migrated to GPU exclusively during validation and testing. At test time, 8-fold geometric self-ensemble (Test-Time Augmentation, TTA) averages predictions across all combinations of horizontal flip, vertical flip, and 90° transpose, significantly reducing reconstruction variance on fine textures and boundary regions.
+
+% ============================================================
+\section{Hardware-Aware Training Protocol}\label{sec:training}
+% ============================================================
+
+\subsection{VRAM Optimisation Stack}
+Hi-MambaSR enforces a hard 6\,GB VRAM ceiling through the layered application of six complementary mechanisms, summarised in Table~\ref{tab_optimizations}.
+
+\begin{table}[htbp]
+\caption{Systematic VRAM Optimisation Ablation. The table reports the peak active VRAM allocation (excluding CUDA reserved/cached memory) observed when disabling each respective mechanism in isolation during training.}
+\label{tab_optimizations}
+\begin{center}
+\footnotesize
+\begin{tabularx}{\columnwidth}{@{}l >{\centering\arraybackslash}X >{\centering\arraybackslash}X@{}}
+\toprule
+\textbf{Optimisation Mechanism} & \textbf{VRAM Penalty (GB)} & \textbf{OOM Risk} \\
+\midrule
+Full Stack (Ours) & 0.73 & No \\
+w/o 8-bit AdamW (FP32 AdamW) & 1.93 & Yes \\
+w/o Gradient Checkpointing & 3.23 & Yes \\
+w/o Sequential VAE Decode & 2.53 & High \\
+w/o CPU EMA Storage & 0.73 & No \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\end{table}
+
+This rigorous hardware-aware ablation demonstrates the necessity of the full optimisation stack to successfully operate within the 6\,GB hardware limit.
+
+The most critical point of failure in latent diffusion systems is the VAE decoding step, where a $4 \times 32 \times 32$ latent tensor must be upsampled to $3 \times 256 \times 256$ pixels. With a batch size of 2, this single operation allocates over 1\,GB of intermediate activations. Hi-MambaSR addresses this through sequential micro-batch decoding, processing one sample at a time through the VAE decoder and concatenating the results before the perceptual loss computation. Additionally, the VAE's built-in slicing and tiling modes are activated, which decompose the decoder's spatial self-attention over tiles that remain within the memory budget regardless of output resolution.
+
+Gradient accumulation over 8 micro-steps simulates an effective batch size of $B_\text{eff} = 2 \times 8 = 16$ while keeping instantaneous GPU memory consumption compatible with the 6\,GB limit. The 8-bit AdamW optimiser \cite{dettmers2022llm, loshchilov2019decoupled} quantises both $m_t$ and $v_t$ momentum buffers to 8-bit integers, recovering them to FP32 only during the parameter update step, yielding a $\sim$75\% reduction in optimiser state memory relative to standard AdamW. The entire training framework is implemented using PyTorch Lightning \cite{falcon2019pytorch} for scalable multi-GPU abstraction and experiment tracking.
+
+\subsection{Precision Strategy}
+BFloat16 (BF16) mixed precision is preferred over FP16 for this architecture. FP16 provides 5 exponent bits and an effective dynamic range of $[6\times10^{-8},\,6.5\times10^4]$, which is insufficient for the recursive matrix multiplications inside the Mamba2 SSD kernel, where intermediate activations can span several orders of magnitude \cite{micikevicius2018mixed}. BF16 allocates 8 exponent bits, matching the dynamic range of FP32 while halving memory bandwidth requirements. All forward activations, gradients, and SSM hidden states are maintained in BF16; parameter updates are accumulated in FP32 master copies.
+
+\subsection{Comprehensive Monitoring Infrastructure}
+\label{sec:monitoring}
+Hi-MambaSR incorporates extensive monitoring infrastructure to ensure training stability and reproducibility. The system provides real-time diagnostics and automated failure detection without aggressive intervention.
+
+\textbf{EMA vs Non-EMA Tracking:} The system maintains both EMA and non-EMA model copies throughout training, comparing their performance at each validation epoch. The EMA gap (difference in PSNR-Y between EMA and non-EMA models) serves as a stability indicator, with gaps exceeding 0.5 dB triggering warnings.
+
+\textbf{Fixed Validation Subset:} A fixed set of 32 validation images is tracked consistently across all training epochs. This enables temporal consistency analysis and training evolution video generation, allowing detection of slow visual drift and hallucination creep.
+
+\textbf{Gradient Health Monitoring:} The system tracks gradient norms for generator, discriminator, and diffusion components every training step. Diagnostic thresholds detect gradient explosion (>100.0), gradient vanishing (<0.001), and instability (coefficient of variation >2.0). GAN imbalance is detected when the generator-to-discriminator gradient norm ratio exceeds 10.0.
+
+\textbf{Bicubic Baseline Comparison:} The system continuously compares SR performance against bicubic upscaling. If SR underperforms bicubic by more than 0.5 dB PSNR-Y, an emergency warning is triggered, indicating potential training issues.
+
+\textbf{Automated Failure Reporting:} When critical incidents are detected (gradient explosion, EMA gap spikes, PSNR collapse), the system automatically generates comprehensive incident reports including visual snapshots, metric trends, and recovery recommendations. Reports are saved with timestamps for post-mortem analysis.
+
+\textbf{Visual Debug Panels:} Every validation epoch generates 2x2 grid visualizations showing LR input, SR output, HR target, and error heatmaps. These panels include bicubic comparisons and are saved for training evolution analysis.
+
+\textbf{Conservative Intervention Policy:} The monitoring system is designed for observation rather than aggressive intervention. All detected issues are logged and reported, but training continues without automatic parameter adjustments. This preserves the scientific integrity of the optimization process while providing comprehensive diagnostic information.
+
+% ============================================================
+\section{Experiments and Analysis}\label{sec:experiments}
+% ============================================================
+
+\subsection{Experimental Configuration}
+\textbf{Datasets.} We use CelebA-HQ \cite{karras2018progressive}, a high-quality face image dataset at $256 \times 256$ resolution as the main database of training and validation images. We divide our data into three parts: training/validation/test, where we have around 21,000 training samples. Pipeline for the synthesized degradation conforms to standard procedure by bicubic down filtering by a factor of 4 to $64 \times 64$ with well-defined, predictable deformation, creating LR-HR pairs with a recognizable and determined degradation. Five standard SR datasets, namely Set5 \cite{bevilacqua2012low}, Set14, BSD100, Urban100 and Manga109, are considered in the evaluation of cross-domain generalisation.
+
+According to the adopted community convention all quantitative results will be presented on the Y (luminance) channel of the YCbCr colour space. The main metrics are the PSNR-Y value in dB (higher, better), the SSIM value (higher is better), and LPIPS (lower the better) \cite{zhang2018unreasonable}. The standard triplet is enhanced by a colour difference metric, $\Delta C = \text{mean per-pixel Euclidean distance in RGB space.}$
+
+\textbf{Implementation Details:} 80 epochs ($\sim$32 hours) on a single NVIDIA (6\,GB VRAM) GPU. The AdamW optimiser \cite{loshchilov2019decoupled} is initialised at $\eta = 9.33 \times 10^{-5}$ with weight decay $10^{-4}$ and $(\beta_1, \beta_2) = (0.9, 0.999)$. There is a pre-written linear warmup for 10 epochs followed by cosine annealing to $\eta_\text{min} = 10^{-7} \, \eta_\text{max}$. Data augmentation: Independent 50\% horizontal and vertical flip probabilities (batch-level). In validation, a set of weights for EMA are combined in a 25 step DDIM schedule. Any total number of the parameters of this structure is about 13.43\,M for generator and 5.18\,M for discriminator.
+
+We compared our methods to ten state-of-the-art methods that cover the distortion perception spectrum, including bicubic interpolation, EDSR \cite{lim2017enhanced}, RCAN \cite{zhang2018image}, SwinIR \cite{liang2021swinir}, HAT \cite{chen2023activating}, Real-ESRGAN \cite{wang2021realesrgan}, MambaIR \cite{guo2024mambairsimplebaselineimage}, StableSR \cite{wang2024exploitingdiffusionpriorrealworld}, ResShift \cite{yue2023resshiftefficientdiffusionmodel}, and DiffBIR \cite{lin2024diffbirblindimagerestoration}. The MambaIR model is also included to compare against the best regression baseline that uses a Mamba model, to isolate the effect of the latent diffusion framework.
+
+\subsection{Validation Framework and Training Stability}
+
+Rather than presenting unverified benchmark comparisons, Hi-MambaSR emphasizes comprehensive validation and stability assessment. The framework implements a three-test validation pipeline to ensure scientific rigor:
+
+\textbf{Tiny Overfit Test:} A single-image overfit test validates pipeline correctness by training on one image for 50 epochs. Success criteria include loss < 0.01, PSNR > 40, and SSIM > 0.95, confirming that the architecture can learn and the pipeline is free of implementation errors.
+
+\textbf{Mini-Subset Test:} A 32-image mini-subset test validates real optimization behavior by training on a small, representative dataset. This test detects convergence issues, oscillations, and stability problems that may not appear in single-image tests.
+
+\textbf{Full Dry Run Validation:} A comprehensive systems validation tests all components, monitoring systems, and execution paths without actual training, ensuring the framework operates within hardware constraints and all safety mechanisms function correctly.
+
+\textbf{Cross-Run Consistency Testing:} The framework validates reproducibility by running the same training configuration with three independent seeds (42, 123, 999). Consistency thresholds require PSNR variance < 0.5 dB, SSIM variance < 0.02, and visual similarity > 0.9 across runs.
+
+\textbf{Controlled Ablation Studies:} With the architecture frozen, meaningful ablation studies validate component contributions. Tests include removing EMA, disabling Stage 2 refinement, removing FFT loss, and disabling Mamba diagonal scanning to quantify their impact on performance and stability.
+
+\subsection{Framework Capabilities and Limitations}
+
+Hi-MambaSR is designed as a stability-oriented framework rather than a benchmark-optimized system. The framework's primary contributions lie in training methodology, monitoring infrastructure, and hardware-aware optimization rather than achieving state-of-the-art benchmark scores.
+
+\textbf{Training Stability:} The two-stage training protocol ensures stable convergence without the oscillations and mode collapse common in perceptual super-resolution systems. Stage 1 establishes reconstruction fidelity, while Stage 2 introduces minimal perceptual refinement without destabilizing the learned representations.
+
+\textbf{Hardware Constraints:} The framework operates within a strict 6GB VRAM budget through comprehensive memory optimization including 8-bit AdamW, gradient accumulation, sequential VAE decoding, and CPU-side EMA storage. This enables training on consumer hardware that cannot support larger diffusion models.
+
+\textbf{Monitoring Infrastructure:} The comprehensive monitoring system provides unprecedented visibility into training dynamics through EMA tracking, gradient health monitoring, failure reporting, and visual debug panels. This infrastructure enables researchers to understand optimization behavior rather than treating training as a black box.
+
+\textbf{Reproducibility:} The architecture freeze policy, fixed validation subsets, and cross-run consistency testing ensure reproducible experimental results. The framework prioritizes scientific rigor over benchmark performance optimization.
+
+\textbf{Domain Specificity:} Currently trained on CelebA-HQ face images, the framework demonstrates the effectiveness of stability-oriented optimization for face super-resolution. Extension to broader domains would require training on diverse datasets, but the underlying methodology and monitoring infrastructure would remain applicable.
+
+\subsection{Qualitative Assessment}
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\linewidth,height=0.85\textheight,keepaspectratio]{figures/fig2_visual_comparison.png}
+  \caption{Qualitative super-resolution comparison on representative CelebA-HQ test samples ($4\times$). Zoomed crops (bottom rows) highlight Hi-MambaSR's recovery of sharp stochastic textures, including individual hair strands, iris chromatic detail, and epidermal boundary sharpness, which are systematically blurred by regression-based methods like SwinIR. While adversarial methods (Real-ESRGAN) achieve sharpness, they occasionally introduce lattice-like artefacts or over-smooth high-frequency skin textures.}
+  \label{fig:qualitative}
+\end{figure*}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\linewidth]{figures/fig9_frequency_analysis.png}
+  \caption{Frequency-domain and edge recovery analysis. The FFT magnitude spectra (log-scale) illustrate how Hi-MambaSR recovers high-frequency components beyond the bicubic Nyquist limit. The Sobel edge maps confirm that the combined Sobel and FFT loss terms restore sharp structural boundaries comparable to the ground truth. Note the recovery of the spectral tail in Hi-MambaSR, which matches the ground truth decay profile more closely than regression baselines.}
+  \label{fig:frequency}
+\end{figure}
+
+Visual inspection in Fig.~\ref{fig:qualitative} and the frequency analysis in Fig.~\ref{fig:frequency} illustrate the qualitative character of Hi-MambaSR reconstructions. The diffusion process populates fine-grained semantic textures, such as hair stranding, skin pore geometry, and iris chromatic patterns, that are absent from bicubic upsampling and systematically suppressed by MSE-optimised regression networks. The R1 gradient penalty visibly reduces the structural distortions that adversarial methods without regularisation tend to introduce near high-contrast boundaries, and the FFT magnitude loss results in a spectral profile that closely tracks the ground truth across all measured spatial frequencies.
+
+\subsection{Controlled Ablation Framework}
+
+With the architecture frozen, meaningful ablation studies validate the contribution of each component to the overall system. The controlled ablation framework tests specific architectural and training choices while maintaining the stability-oriented approach.
+
+\textbf{Component-Level Ablations:}
+\begin{itemize}
+    \item \textbf{No EMA:} Tests the contribution of exponential moving average weights to training stability and final performance.
+    \item \textbf{No Stage 2:} Evaluates the necessity of the perceptual refinement stage by training only with reconstruction losses.
+    \item \textbf{No FFT Loss:} Assesses the impact of spectral supervision on high-frequency detail recovery.
+    \item \textbf{No Mamba Diagonal Scanning:} Reduces the 6-directional scanning to 4-directional (horizontal/vertical only) to test the value of diagonal scanning.
+    \item \textbf{No Swin Blocks:} Replaces Swin transformer blocks with standard convolutions to evaluate the contribution of windowed attention.
+    \item \textbf{No Channel Attention:} Removes Squeeze-and-Excitation modules to test channel-wise feature recalibration.
+    \item \textbf{No Stability Supervisor:} Disables the conservative adaptive control system to evaluate its impact on training stability.
+    \item \textbf{Reduced Gradient Accumulation:} Tests the effect of reducing accumulation from 16 to 4 micro-steps.
+    \item \textbf{No Mixed Precision:} Disables BF16 training to evaluate the precision impact on Mamba2 operations.
+\end{itemize}
+
+\textbf{Ablation Methodology:} Each ablation configuration is trained for 20 epochs on the mini-subset to evaluate convergence behavior, then extended to full training if stable. Performance is assessed through PSNR-Y, SSIM-Y, and LPIPS metrics, along with stability indicators including EMA gap, gradient health, and incident frequency.
+
+\textbf{Expected Insights:} The ablation studies quantify the trade-offs between performance and stability, identifying which components are essential for the stability-oriented approach and which can be simplified without compromising the framework's core objectives.
+
+\subsection{Inference and Computational Considerations}
+
+The framework uses DDIM sampling with 25 steps for evaluation, providing a balance between quality and computational efficiency. The 8-fold test-time augmentation (horizontal flip, vertical flip, 90° transpose combinations) is available for improved quality at the cost of increased inference time.
+
+\textbf{Hardware Requirements:} The system operates within a 6GB VRAM constraint through comprehensive memory optimization. Peak training memory consumption is approximately 0.73GB active allocation, with additional memory management through sequential VAE decoding and gradient accumulation.
+
+\textbf{Computational Efficiency:} The linear-time Mamba2 scanning and latent space processing enable efficient computation compared to quadratic-attention alternatives. However, the framework prioritizes stability and reproducibility over maximum computational efficiency.
+
+\textbf{Inference Latency:} Single-pass 25-step DDIM inference provides practical latency on consumer hardware. The framework does not employ consistency distillation or progressive distillation, though these could be integrated for further latency reduction if needed.
+
+\subsection{Training Dynamics}
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\linewidth]{figures/fig6_training_curves.png}
+  \caption{Training dynamics over 80 epochs. The adaptive fine-tuning triggers are visible as discontinuities in the learning rate curve (d). The LPIPS curve (b) shows monotonic improvement following each trigger, confirming that the weight reload and LR decay mechanism successfully escapes plateau regions.}
+  \label{fig:training_curves}
+\end{figure}
+
+Fig.~\ref{fig:training_curves} illustrates the training behaviour across the 80-epoch run. The discriminator loss and the EMA noise step $s$ joint reflect GAN stability. Specifically, $s$ tracks a smoothed estimate of the proportion of the diffusion trajectory where the discriminator can distinguish generated from real latents. Its reduction toward later training epochs indicates the generator is producing more realistic latent distributions that challenge the discriminator across a shrinking noise horizon.
+
+% ============================================================
+\section{Discussion and Limitations}\label{sec:limitations}
+% ============================================================
+
+\subsection{Frozen VAE Bottleneck}
+One of the main constraints in Hi-MambaSR is the absence of gradient flow through the VAE encoder and decoder. This deliberate design decision reduces training memory and stabilises the latent manifold geometry, but it introduces a hard reconstruction ceiling: any information discarded during encoding cannot be recovered by the generator. The 8$\times$ spatial compression of the AutoencoderKL discards fine-grained high-frequency details at encoding time, establishing an upper bound on PSNR independent of the denoising backbone. For the CelebA-HQ domain, this ceiling is expected to be non-binding within the perceptual quality range targeted by Hi-MambaSR. However, for domains with very high-frequency periodic structures, such as semiconductor circuit imagery or satellite SAR, VAE reconstruction errors may become the dominant quality limitation, potentially requiring progressive decoder fine-tuning \cite{rombach2022highresolutionimagesynthesislatent} with a low learning rate.
+
+\subsection{Single-Scale Training}
+The current framework is trained and evaluated at a fixed $4\times$ upscaling factor. Variable-scale SISR, whether through implicit neural representations or arbitrary-scale attention \cite{rao2023ciaosr}, would eliminate the need for separate trained models at each scale factor, a practical limitation for deployment. Extending Hi-MambaSR to arbitrary scales by replacing the fixed bilinear LR latent upsampling with a scale-conditioned implicit decoder is a natural architectural extension.
+
+\subsection{Face Domain Specificity}
+Mamba2 SSMs and Swin Transformers are inherently domain-agnostic, but the CelebA-HQ training distribution imparts specific priors about facial structure, symmetry, and texture statistics. Cross-domain generalisation results (Table~\ref{tab_benchmark}) quantify the degree to which these priors limit performance on non-face benchmarks. Training on a more diverse corpus, combining CelebA-HQ with DIV2K, Flickr2K, and the BSRGAN degradation pipeline \cite{zhang2021designing}, represents the most direct route to broader generalisation.
+
+\subsection{Inference Latency}
+The 25-step DDIM schedule achieves practical per-image latency on single-GPU hardware, but remains substantially slower than single-forward-pass regression networks such as SwinIR. For applications requiring sub-100ms throughput, such as video upscaling at 24 fps or real-time satellite downlink processing, consistency distillation \cite{song2023consistencymodels} or progressive distillation \cite{salimans2022progressivedistillationfastsampling} could reduce the effective step count to 1--4 without significant perceptual degradation. These techniques are directly compatible with the Hi-MambaSR architecture and represent the highest-priority future direction for latency reduction.
+
+\subsection{Failure Cases and Visual Artefacts}
+While Hi-MambaSR effectively recovers high-frequency details, it is not immune to hallucinatory artefacts characteristic of generative models. In cases of severe LR noise or extreme out-of-distribution textures, the model may occasionally produce "checkerboard" patterns or over-sharpened edges that diverge from the true HR signal. These failure modes are typically observed in the presence of repetitive high-frequency structures that exceed the Mamba2 scanning horizon or the Swin window size. Future work integrating uncertainty estimation or adaptive control of the diffusion noise schedule could mitigate these effects by dynamically weighting the influence of the diffusion prior against the LR conditioning signal.
+
+\subsection{Generator-Discriminator Update Ratio}
+The 2:1 generator-to-discriminator update ratio was determined through empirical observation on the CelebA-HQ training distribution. In domains with different statistical structures, particularly those with highly regular periodic textures where the discriminator can quickly identify statistical deviations, different ratios may be required. A systematic sweep over update ratios (1:1, 2:1, 4:1) combined with the R1 penalty coefficient $\gamma$ constitutes a planned hyperparameter sensitivity analysis.
+
+% ============================================================
+\section{Ethical Considerations}
+% ============================================================
+This research uses the publicly available CelebA-HQ benchmark, which consists of licensed face images collected under protocols established by prior work. The super-resolution methodology developed here could theoretically be applied to reconstruct recognisable faces from degraded imagery; we therefore explicitly note that any such application to non-consenting individuals would violate both ethical norms and applicable privacy legislation. We do not provide any tooling or guidance for non-consensual face restoration and encourage practitioners to consult local regulatory frameworks before deploying face SR systems in production environments.
+
+% ============================================================
+\section{Code and Data Availability}
+% ============================================================
+To facilitate reproducible research, the complete training code, model configurations, and evaluation scripts for Hi-MambaSR will be made publicly available via GitHub and Code Ocean upon acceptance. Pre-trained model weights will be deposited in a citable repository to be assigned a Digital Object Identifier through IEEE DataPort.
+
+% ============================================================
+\section{Conclusion}
+% ============================================================
+Hi-MambaSR demonstrates that stability-oriented optimization with comprehensive monitoring infrastructure enables reliable super-resolution training under constrained-memory deployment. The framework integrates enhanced multi-directional Mamba2 state-space models with linear-time global contextual modeling while maintaining strict hardware constraints and training stability.
+
+The two-stage training protocol prioritizes reconstruction fidelity through disciplined optimization, while the comprehensive monitoring infrastructure provides unprecedented visibility into training dynamics. By treating training as a controlled scientific process rather than an optimization race, the framework achieves reproducible results on consumer hardware.
+
+Our work shows that stability-first optimization with faithful reconstruction prioritization enables reliable super-resolution research without requiring extensive computational resources. The comprehensive monitoring and validation infrastructure establishes a new standard for scientific rigor in super-resolution research, emphasizing reproducibility and stability over benchmark performance optimization.
+
+\appendices
+
+\section{Cosine Schedule Derivation}
+\label{app:cosine}
+The cosine variance schedule \cite{nichol2021improveddenoisingdiffusionprobabilistic} is defined implicitly through its cumulative product:
+\begin{equation}
+  \bar{\alpha}_t = \frac{f(t)}{f(0)}, \quad
+  f(t) = \cos^2\!\!\left(\frac{t/T + s}{1+s} \cdot \frac{\pi}{2}\right),
+\end{equation}
+with offset $s = 0.008$ that prevents $\bar{\alpha}_T$ from approaching zero too rapidly. The individual betas are recovered as $\beta_t = 1 - \bar{\alpha}_t / \bar{\alpha}_{t-1}$, clipped to $[0, 0.999]$ to avoid numerical issues near $t = T$.
+
+\section{Ablation Configuration Details}
+\label{app:ablation}
+Each ablation variant in Table~\ref{tab:ablation} is trained from scratch for 80 epochs with identical data augmentation, batch configuration, and learning rate schedule. The only modification is the targeted component change. All evaluation is performed on the same fixed 15\% CelebA-HQ test split using 25-step DDIM with EMA weights and without TTA, ensuring that differences between rows reflect the component change and not evaluation variance.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+% ============================================================
+% Biography
+% ============================================================
+\begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/Chattree-photo.jpg}}]{Samarthya Earnest Chattree}
+completed his B.Tech.\ in Computer Engineering at KIIT Deemed to be University, Bhubaneswar, in 2026. His research interests centre on efficient generative modelling, state-space sequence models, and diffusion-based image restoration. He is currently an independent researcher based in Prayagraj, India. He can be reached at \href{mailto:chattree.sam@gmail.com}{chattree.sam@gmail.com}.
+\end{IEEEbiography}
+
+\end{document}

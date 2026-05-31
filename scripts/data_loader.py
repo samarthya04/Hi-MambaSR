@@ -14,7 +14,7 @@ import pytorch_lightning as pl
 from torch.utils.data import DataLoader, Dataset, random_split
 from torchvision import transforms
 
-# --- CUDA-Safe Multiprocessing for Mamba ---
+# CUDA-Safe Multiprocessing for Mamba
 # Mamba's CUDA kernels can conflict with the default 'fork' on Linux.
 # 'spawn' ensures workers have a clean memory space.
 try:
@@ -24,7 +24,7 @@ except RuntimeError:
     pass
 
 class ResizeByScale:
-    """Efficient callable for scaling factors."""
+    """Efficient callable for image scaling operations."""
     def __init__(self, scale):
         self.scale = scale
         self.interpolation = transforms.InterpolationMode.BICUBIC
@@ -34,7 +34,7 @@ class ResizeByScale:
         return transforms.functional.resize(img, new_size, interpolation=self.interpolation, antialias=True)
 
 class PairedImagesDataset(Dataset):
-    """Memory-mapped ready dataset for paired Super-Resolution images."""
+    """Dataset for paired low-resolution and high-resolution image training."""
     def __init__(self, lr_dir: Path, hr_dir: Path, transform_hr=None, transform_lr=None):
         self.lr_dir, self.hr_dir = lr_dir, hr_dir
         self.transform_hr, self.transform_lr = transform_hr, transform_lr
@@ -78,8 +78,8 @@ class PairedImagesDataset(Dataset):
 
 class ResumableDataLoader(DataLoader):
     """
-    DataLoader wrapper that supports state_dict for mid-epoch resumption.
-    Fast-forwards the batch_sampler so workers do not needlessly fetch data.
+    DataLoader wrapper supporting state_dict for mid-epoch resumption.
+    Fast-forwards the batch_sampler to avoid redundant data fetching.
     """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -124,25 +124,36 @@ class ResumableDataLoader(DataLoader):
 
 class PairedImagesDataModule(pl.LightningDataModule):
     """
-    Lightning DataModule optimized for GPU throughput.
-    Includes Pin-Memory, Persistent Workers, and Vectorized Batching.
+    Lightning DataModule optimized for GPU throughput with pin-memory,
+    persistent workers, and vectorized batching for efficient data loading.
     """
-    def __init__(self, cfg, lr_dir: Path, hr_dir: Path, batch_size: int = 32, scale: int = None):
+    def __init__(self, cfg=None, lr_dir: Path=None, hr_dir: Path=None, batch_size: int = 32, scale: int = None, 
+                 data_path: str = None, num_workers: int = 4, scale_factor: int = 4, patch_size: int = 64):
         super().__init__()
         self.cfg = cfg
-        self.lr_dir, self.hr_dir = lr_dir, hr_dir
-        self.batch_size = batch_size
-        self.scale = scale if scale is not None else self.cfg.dataset.scale
+        
+        # Support both legacy (cfg, dirs) and new (data_path, etc) initialization
+        if data_path:
+            self.lr_dir = Path(data_path) / "LR"
+            self.hr_dir = Path(data_path) / "HR"
+            self.scale = scale_factor
+            self.batch_size = batch_size
+            self.num_workers = num_workers
+            self.patch_size = patch_size
+        else:
+            self.lr_dir = lr_dir
+            self.hr_dir = hr_dir
+            self.batch_size = batch_size
+            self.scale = scale if scale is not None else (self.cfg.dataset.scale if self.cfg else 4)
+            self.patch_size = patch_size
 
         # Normalize RGB images from [0, 1] to [-1, 1] for all 3 channels
-        # Note: (0.5,) is a 1-element tuple — it only normalizes 1 channel.
-        # Must use (0.5, 0.5, 0.5) for proper 3-channel normalization.
         transform_list = [
             transforms.ToTensor(),
             transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5))
         ]
         
-        if self.cfg.dataset.resize:
+        if self.cfg and hasattr(self.cfg, 'dataset') and self.cfg.dataset.resize:
             self.transform_hr = transforms.Compose(transform_list)
             self.transform_lr = transforms.Compose([ResizeByScale(self.scale)] + transform_list)
         else:
@@ -151,14 +162,40 @@ class PairedImagesDataModule(pl.LightningDataModule):
 
     def setup(self, stage=None):
         """Prepares train, val, and test splits with path safety."""
+        def resolve_split_path(base_path, split):
+            path_str = str(base_path)
+            for placeholder in ["|train_test|", "|train_val_test|", "|train_test_val|"]:
+                if placeholder in path_str:
+                    path_str = path_str.replace(placeholder, split)
+            return Path(path_str)
+
         if stage == "fit" or stage is None:
-            self.paired_images_train = PairedImagesDataset(self.lr_dir / "train", self.hr_dir / "train", self.transform_hr, self.transform_lr)
-            self.paired_images_val = PairedImagesDataset(self.lr_dir / "val", self.hr_dir / "val", self.transform_hr, self.transform_lr)
+            # Check if self.lr_dir has train/val subdirectories directly
+            if (self.lr_dir / "train").exists() and (self.hr_dir / "train").exists():
+                train_lr = self.lr_dir / "train"
+                train_hr = self.hr_dir / "train"
+                val_lr = self.lr_dir / "val" if (self.lr_dir / "val").exists() else train_lr
+                val_hr = self.hr_dir / "val" if (self.hr_dir / "val").exists() else train_hr
+            else:
+                train_lr = resolve_split_path(self.lr_dir, "train")
+                train_hr = resolve_split_path(self.hr_dir, "train")
+                val_lr = resolve_split_path(self.lr_dir, "val")
+                val_hr = resolve_split_path(self.hr_dir, "val")
+                
+                # If resolve_split_path did not change the path, fall back to base directories
+                if train_lr == self.lr_dir:
+                    train_lr = self.lr_dir
+                    train_hr = self.hr_dir
+                    val_lr = self.lr_dir
+                    val_hr = self.hr_dir
+
+            self.paired_images_train = PairedImagesDataset(train_lr, train_hr, self.transform_hr, self.transform_lr)
+            self.paired_images_val = PairedImagesDataset(val_lr, val_hr, self.transform_hr, self.transform_lr)
         
         elif stage == "train_val_test":
             for s in ["train", "val", "test"]:
-                path_lr = Path(str(self.lr_dir).replace("|train_val_test|", s))
-                path_hr = Path(str(self.hr_dir).replace("|train_val_test|", s))
+                path_lr = resolve_split_path(self.lr_dir, s)
+                path_hr = resolve_split_path(self.hr_dir, s)
                 if not path_lr.is_dir() or not path_hr.is_dir():
                     log.warning(f"Split '{s}' not found at {path_lr} / {path_hr} — skipping.")
                     continue
@@ -178,7 +215,7 @@ class PairedImagesDataModule(pl.LightningDataModule):
             # Caps workers at 4. Utilizing 'spawn' multiprocessing with many workers 
             # duplicates the Python interpreter memory footprint and causes RAM OOMs.
             num_workers=min(4, os.cpu_count() or 1), 
-            collate_fn=self.collate_cropping_fn,
+            collate_fn=CroppingCollateFn(self.scale),
             persistent_workers=True, # Prevents overhead between epochs
             pin_memory=True,         # Faster CPU -> GPU transfer via DMA
             prefetch_factor=2        # Prepares next batches while current is training
@@ -189,7 +226,7 @@ class PairedImagesDataModule(pl.LightningDataModule):
             self.paired_images_val, 
             batch_size=self.batch_size, 
             num_workers=min(2, os.cpu_count() or 1), 
-            collate_fn=self.collate_padding_fn, 
+            collate_fn=PaddingCollateFn(self.scale), 
             persistent_workers=True, 
             pin_memory=True
         )
@@ -201,13 +238,18 @@ class PairedImagesDataModule(pl.LightningDataModule):
             self.paired_images_test, 
             batch_size=self.batch_size, 
             num_workers=min(2, os.cpu_count() or 1), 
-            collate_fn=self.collate_padding_fn, 
+            collate_fn=PaddingCollateFn(self.scale), 
             persistent_workers=True, 
             pin_memory=True
         )
 
-    def collate_cropping_fn(self, batch):
-        """Vectorized random cropping that correctly handles LR/HR dimension mismatch."""
+
+class CroppingCollateFn:
+    """Vectorized random cropping for LR/HR dimension mismatch handling."""
+    def __init__(self, scale):
+        self.scale = scale
+
+    def __call__(self, batch):
         k = 64
         
         # Compute crop sizes independently for LR and HR
@@ -253,8 +295,13 @@ class PairedImagesDataModule(pl.LightningDataModule):
             "original_size": orig_sizes
         }
 
-    def collate_padding_fn(self, batch):
-        """Zero-pads images for validation/inference to preserve exact aspect ratios."""
+
+class PaddingCollateFn:
+    """Zero-padding collate function for validation/inference to preserve aspect ratios."""
+    def __init__(self, scale):
+        self.scale = scale
+
+    def __call__(self, batch):
         k = 96
         max_h = math.ceil(max(img.size(1) for img, _ in batch) / k) * k
         max_w = math.ceil(max(img.size(2) for img, _ in batch) / k) * k
@@ -277,7 +324,7 @@ class PairedImagesDataModule(pl.LightningDataModule):
         }
 
 def train_val_test_loader(cfg):
-    """Factory for loading dataset paths from YAML."""
+    """Factory function for loading dataset paths from configuration."""
     name, scale = cfg.dataset.name, cfg.dataset.scale
     normalized_name = str(name).lower()
 
@@ -312,3 +359,6 @@ def train_val_test_loader(cfg):
         raise ValueError(f"Dataset '{name}' not recognized.")
 
     return dm.train_dataloader(), dm.val_dataloader(), dm.test_dataloader()
+
+# Alias for compatibility with training scripts
+SRDataModule = PairedImagesDataModule

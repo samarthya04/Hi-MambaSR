@@ -1,13 +1,9 @@
-"""Key Publication-Level Enhancements:
-BCEWithLogits Alignment: Removed nn.Sigmoid() from the final layer. Research-grade GANs use raw logits with torch.nn.BCEWithLogitsLoss to benefit from the log-sum-exp trick, which prevents vanishing gradients when the discriminator becomes too confident.
+"""
+Discriminator Module for Hi-MambaSR.
 
-Spectral Normalization (SN): Integrated spectral_norm as an option. This is a primary technical requirement for modern GAN papers to ensure the Discriminator remains a K-Lipschitz function.
-
-VRAM Efficiency: Added inplace=True to all LeakyReLU activations to reduce memory allocation during the forward pass.
-
-Flexible Conditioning: The Discriminator is now explicitly configured for 6 channels (supporting the concatenation of HR/SR and the LR condition), which is the standard for conditional SR-GANs.
-
-Modern Weights API: Updated the ResNetDiscriminator to use the modern torchvision weights API, ensuring the code is compatible with 2025/2026 library versions.
+This module implements adversarial discriminators for super-resolution tasks,
+incorporating modern GAN training techniques including spectral normalization
+and gradient penalty regularization for stable training dynamics.
 """
 
 import torch
@@ -151,3 +147,24 @@ class ResNetDiscriminator(nn.Module):
         
         feat = self.features(x)
         return self.head(feat)
+
+
+class MultiScaleDiscriminator(Discriminator):
+    """Alias for ``Discriminator`` that accepts additional keyword arguments.
+
+    Provides API compatibility with callers that pass ``num_scales`` and
+    ``spectral_norm`` keyword arguments.
+    """
+    def __init__(
+        self,
+        in_channels: int = 6,
+        channels: List[int] = [64, 128, 256, 512],
+        use_sn: bool = True,
+        num_scales: int = 2,        # Accepted for API compatibility
+        spectral_norm: bool = True,  # Maps to use_sn
+    ) -> None:
+        super().__init__(
+            in_channels=in_channels,
+            channels=channels,
+            use_sn=spectral_norm,
+        )

@@ -102,7 +102,6 @@ class HiMambaSR(pl.LightningModule):
         for param in self.ae.parameters():
             param.requires_grad = False
 
-        self._raw_generator = unet
         self.automatic_optimization = False
         self.test_step_outputs = []
         
@@ -112,7 +111,7 @@ class HiMambaSR(pl.LightningModule):
         
         # Memory Optimization: EMA generator is maintained on CPU during training 
         # to reduce GPU memory pressure (approx. 734MB VRAM savings).
-        self.ema_generator = copy.deepcopy(self._raw_generator).cpu()
+        self.ema_generator = copy.deepcopy(self.generator).cpu()
         self.ema_generator.eval()
         for p in self.ema_generator.parameters():
             p.requires_grad = False
@@ -123,6 +122,19 @@ class HiMambaSR(pl.LightningModule):
         
         self._register_sobel_kernels()
         self._register_fft_buffers()
+        self._register_hfen_kernels()
+
+    def _register_hfen_kernels(self):
+        """Pre-compute Laplacian of Gaussian (LoG) for HFEN metric."""
+        # Standard LoG kernel (5x5, sigma=1.5)
+        kernel = torch.tensor([
+            [0, 0, 1, 0, 0],
+            [0, 1, 2, 1, 0],
+            [1, 2, -16, 2, 1],
+            [0, 1, 2, 1, 0],
+            [0, 0, 1, 0, 0]
+        ], dtype=torch.float32).view(1, 1, 5, 5)
+        self.register_buffer('log_kernel', kernel)
 
     def _register_fft_buffers(self):
         """Pre-compute frequency distance maps to avoid re-allocation overhead."""
@@ -269,6 +281,18 @@ class HiMambaSR(pl.LightningModule):
         with torch.no_grad():
             hr_grads = get_gradients(hr)
         return F.l1_loss(get_gradients(sr), hr_grads)
+    def calculate_hfen(self, sr: torch.Tensor, hr: torch.Tensor) -> torch.Tensor:
+        """High-Frequency Error Norm (HFEN) using Laplacian of Gaussian."""
+        def apply_log(x):
+            x_y = 16./255. + (65.481/255. * x[:, 0:1] + 128.553/255. * x[:, 1:2] + 24.966/255. * x[:, 2:3])
+            padding = (self.log_kernel.shape[-1] - 1) // 2
+            return F.conv2d(F.pad(x_y, (padding,)*4, mode='reflect'), self.log_kernel)
+        
+        with torch.no_grad():
+            log_sr = apply_log(sr)
+            log_hr = apply_log(hr)
+            hfen = torch.norm(log_hr - log_sr, p=2) / (torch.norm(log_hr, p=2) + 1e-8)
+        return hfen
 
     def _compute_r1_penalty(self, real_input: torch.Tensor, real_output: torch.Tensor) -> torch.Tensor:
         """R1 gradient penalty (Mescheder et al., 2018 / StyleGAN2).
@@ -401,6 +425,10 @@ class HiMambaSR(pl.LightningModule):
         self.manual_backward(g_loss / self.accumulate_grad_batches)
         
         if is_accumulation_step:
+            # Diagnostics: Capture total gradient norm before clipping
+            g_norm = torch.nn.utils.clip_grad_norm_(self.generator.parameters(), max_norm=1e6)
+            self.log("grad/g_norm", g_norm, on_step=True, prog_bar=False)
+            
             self.clip_gradients(optimizer_g, gradient_clip_val=self._gradient_clip_val, gradient_clip_algorithm="norm")
             optimizer_g.step()
             
@@ -410,7 +438,7 @@ class HiMambaSR(pl.LightningModule):
                 with torch.no_grad():
                     for ema_p, raw_p in zip(
                         self.ema_generator.parameters(),
-                        self._raw_generator.parameters()
+                        self.generator.parameters()
                     ):
                         # Transfer to CPU without blocking the next GPU kernel launch
                         raw_data = raw_p.data.to(ema_p.device, non_blocking=True)
@@ -436,8 +464,9 @@ class HiMambaSR(pl.LightningModule):
         # Train D every `d_train_ratio` steps to prevent mode collapse.
         # Previously D was either never trained (bug) or trained every step (collapsed).
         # With ratio=2, D gets 50% of the updates G gets — empirically stable.
+        # Guard: skip D entirely when alfa_adv=0.0 (e.g. during tiny overfit test)
         d_loss = torch.tensor(0.0, device=self.device)
-        if batch_idx % self._d_train_ratio == 0:
+        if self.alfa_adv > 0 and batch_idx % self._d_train_ratio == 0:
             self.toggle_optimizer(optimizer_d)
             
             if batch_idx % (self.accumulate_grad_batches * self._d_train_ratio) == 0:
@@ -470,9 +499,20 @@ class HiMambaSR(pl.LightningModule):
             
             d_is_accum = (batch_idx // self._d_train_ratio + 1) % self.accumulate_grad_batches == 0
             if d_is_accum or is_accumulation_step:
+                # Diagnostics: Capture total gradient norm
+                d_norm = torch.nn.utils.clip_grad_norm_(self.discriminator.parameters(), max_norm=1e6)
+                self.log("grad/d_norm", d_norm, on_step=True, prog_bar=False)
+                
+                # Grad Ratio: Detect Adversarial Imbalance
+                if 'g_norm' in locals() or hasattr(self, '_last_g_norm'):
+                    current_g_norm = g_norm if 'g_norm' in locals() else self._last_g_norm
+                    self.log("grad/ratio", d_norm / (current_g_norm + 1e-8), on_step=True)
+                self._last_d_norm = d_norm
+                
                 self.clip_gradients(optimizer_d, gradient_clip_val=self._gradient_clip_val, gradient_clip_algorithm="norm")
                 optimizer_d.step()
             self.untoggle_optimizer(optimizer_d)
+            if 'g_norm' in locals(): self._last_g_norm = g_norm
             
             if r1_penalty.item() > 0:
                 self.log("train/r1_penalty", r1_penalty.detach(), prog_bar=False, batch_size=lr_img.shape[0])
@@ -521,6 +561,7 @@ class HiMambaSR(pl.LightningModule):
         """LR scheduler step + periodic memory cleanup."""
         sch_g, sch_d = self.lr_schedulers()
         self.log("lr/gen", sch_g.get_last_lr()[0], on_epoch=True, prog_bar=True)
+        self.log("lr/disc", sch_d.get_last_lr()[0], on_epoch=True, prog_bar=True)
         sch_g.step()
         sch_d.step()
         # Merged from previous duplicate: periodic GC cleanup
@@ -586,6 +627,39 @@ class HiMambaSR(pl.LightningModule):
         val_color_diff = float(np.mean(color_diff_vals))
         val_lpips = float(np.mean(lpips_vals))
         
+        # Diagnostics: HFEN and EMA Divergence (Expensive metrics)
+        val_hfen = self.calculate_hfen(sr_img, hr_img).item()
+        
+        # EMA Gap: Periodic calculation (every 4 epochs) to save VRAM on 6GB hardware
+        ema_gap = 0.0
+        if self.current_epoch % 4 == 0:
+            with torch.no_grad():
+                scale = self.ae.config.scaling_factor
+                lr_lat = self.ae.encode(lr_img).latent_dist.mode().detach() * scale
+                sr_ema = self.ema_generator.to(self.device)(lr_lat, torch.zeros_like(lr_lat), torch.zeros(lr_lat.shape[0], device=self.device, dtype=torch.long))
+                sr_ema_decoded = self.micro_batch_decode(sr_ema)
+                sr_img_perc = F.interpolate(sr_img, size=(256, 256), mode='bilinear', align_corners=False)
+                sr_ema_perc = F.interpolate(sr_ema_decoded, size=(256, 256), mode='bilinear', align_corners=False)
+                ema_gap = self.lpips(self.normalize_for_lpips(sr_img_perc), self.normalize_for_lpips(sr_ema_perc)).item()
+                self.lpips.reset()
+        else:
+            # Carry over last known gap from tuner history if possible
+            for cb in self.trainer.callbacks:
+                if cb.__class__.__name__ == "AdaptiveFineTuneCallback":
+                    history = cb.tuner.history.get('ema_gap', [])
+                    if history: ema_gap = history[-1]
+                    break
+
+        self.log_dict({
+            "val_PSNR": val_psnr, 
+            "val_PSNR_RGB": val_psnr_rgb,
+            "val_SSIM": val_ssim, 
+            "val_LPIPS": val_lpips,
+            "val_ColorDiff": val_color_diff,
+            "val_HFEN": val_hfen,
+            "val_EMA_Gap": ema_gap
+        }, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=hr_img.shape[0])
+
         # Reuse already-computed values — no second loop needed
         per_image_metrics_list = list(zip(
             psnr_vals, ssim_vals, lpips_vals, psnr_rgb_vals, color_diff_vals

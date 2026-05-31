@@ -1,14 +1,11 @@
-"""Key Publication-Level Enhancements:
-nn.ModuleDict Integration: Replaced the standard Python dictionary with nn.ModuleDict. This ensures that when you call .to(device) or .cuda() on the FeatureExtractor, all the VGG layers are moved correctly without manual iteration.
+"""Multi-scale perceptual feature extractor based on VGG-19.
 
-register_buffer for Normalization: Using register_buffer for mean and std is the best practice. It ensures these constants are part of the model state (saved in .ckpt) but are correctly excluded from the optimizer's parameter list.
-
-Modern Weights API: Updated to VGG19_Weights.IMAGENET1K_V1 to comply with the latest torchvision standards, replacing the deprecated pretrained=True.
-
-Implicit Eval Enforcement: Overrode the train() method. Perceptual extractors should never be in training mode (which would affect Dropout or BatchNorm behavior); this safeguard ensures consistency regardless of the LightningModule state.
-
-Optimized Forward Pass: The previous implementation re-processed the images from the start in every loop iteration. This version uses a sequential forward pass, where each block builds on the output of the previous one, significantly reducing redundant computations and GPU memory overhead.
+Provides hierarchical semantic distance computation for perceptual loss
+in super-resolution training.  Feature maps are extracted at five
+standard convolutional stages (Conv1_2 through Conv5_4) and compared
+via weighted L1 distance.
 """
+
 
 import torch
 import torch.nn as nn

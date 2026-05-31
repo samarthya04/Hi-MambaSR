@@ -1,13 +1,9 @@
-"""Key Publication-Level Enhancements:
-Broadcasting Efficiency: Replaced the apply function with a high-performance _extract method. This uses view for broadcasting instead of expand, which significantly reduces memory fragmentation during the sampling loop.
+"""
+Diffusion Module for Hi-MambaSR.
 
-Cosine Beta Schedule Logic: Fixed the implementation of the Cosine schedule to match the original paper (Nichol et al.), which is more stable for Latent Diffusion.
-
-Coefficient Pre-Caching: Values like sqrt_alpha_bar are calculated once in set_timesteps and stored. This prevents thousands of redundant sqrt and np.prod operations during a single image generation.
-
-Device-Aware Sampling: The sample method now dynamically identifies the model's device and caches tensors locally, preventing expensive CPU-GPU synchronization bottlenecks in every iteration.
-
-DDIM ODE Solver: The ddim_posterior is mathematically aligned with the deterministic probability flow ODE, enabling high-quality results in fewer steps (essential for your "Efficiency Argument").
+This module implements the forward and reverse diffusion processes for latent
+denoising, supporting both DDPM (stochastic) and DDIM (deterministic) sampling
+strategies with optimized coefficient caching for efficient inference.
 """
 
 import math
@@ -204,7 +200,6 @@ class Diffusion:
                     x_t = self.posterior(x_t, pred_x_0, t)
             else:
                 x_t = pred_x_0
-                
         return x_t.detach()
 
     def _extract_cached(self, factors_tensor: torch.Tensor, t: torch.Tensor, shape: torch.Size) -> torch.Tensor:

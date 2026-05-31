@@ -1,14 +1,11 @@
-"""Key Research Features Added:
-Metric Cleaning: Automatically strips test/ and val/ prefixes from logged data to ensure that your CSV exports and WandB charts use clean, publication-ready labels (e.g., LPIPS instead of test/LPIPS).
+"""Hi-MambaSR evaluation and benchmarking suite.
 
-Unique Export Tracking: The save_results_to_csv function now uses a counter to prevent overwriting results if you run multiple evaluations back-to-back.
-
-Comprehensive Configuration Support: The logic handles mode: all, mode: steps, and mode: posterior dynamically, allowing you to generate the specific data needed for different tables in your paper (e.g., a sampling speed vs. quality table).
-
-Flexible Weight Loading: Added logic to handle both raw .pth files and full .ckpt files, ensuring that the script works regardless of how you serialized the model during training.
-
-Multi-GPU Inference Support: The script is fully compatible with Lightning's accelerator and devices configuration, allowing for high-speed evaluation on large test sets.
+Evaluates a trained Hi-MambaSR model across standard super-resolution
+benchmarks (Set5, Set14, BSD100, Urban100, Manga109) with configurable
+diffusion sampling strategies (DDPM/DDIM) and timestep resolutions.
+Results are exported to CSV for publication tables.
 """
+
 
 import os
 import warnings
@@ -30,7 +27,7 @@ from scripts.exceptions import (
     UnknownModeException,
 )
 from scripts.model_config import model_selection
-from scripts.utilis import model_path
+from scripts.utils import model_path
 
 log = logging.getLogger(__name__)
 

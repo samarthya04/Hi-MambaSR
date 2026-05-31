@@ -1,86 +1,73 @@
 # ==============================================================================
-# Hi-MambaSR v2: Mamba2 (SSD) Hierarchical State-Space Latent Diffusion SR
-# Fresh Training Configuration | Mamba2 4-Direction + FFT Frequency Loss
-# Key architectural features:
-#   - Mamba2 (SSD): faster training, larger state (d_state=64)
-#   - 4-directional spatial scanning for complete 2D coverage
-#   - Channel widths [64, 96, 128, 192]
-#   - FFT frequency loss for sharper high-frequency reconstruction
-#   - Channel Attention (SE) in bottleneck for adaptive feature selection
-#   - Adaptive fine-tuning: auto-triggers when validation plateaus
-# VRAM target: <5.5 GB peak on RTX 4050 6GB
+# Hi-MambaSR: Hierarchical State-Space Refinement for Latent Diffusion SR
+# Primary Training Configuration
 # ==============================================================================
 
 seed: 42
-
-mode: 'train' 
-use_perceptual_loss: true 
+mode: 'train'
+use_perceptual_loss: true
 
 model:
   name: 'Hi-MambaSR'
-  lr: 9.33e-05                      # Updated: Stage 1 Fine-Tuning (was 2e-4)
-  alfa_perceptual: 0.08           # Reset to optimal value (was drifted to 0.0512 by fine-tuning)
+  lr: 9.33e-05
+  alfa_perceptual: 0.08
   alfa_adv: 0.02
-  alfa_color: 0.25                # Reset to optimal value (was drifted to 0.3906)
-  alfa_edge: 0.0575               # Reset to optimal value (was drifted to 0.076)
+  alfa_color: 0.25
+  alfa_edge: 0.0575
   alfa_lat_reg: 5e-4
-  alfa_fft: 0.0575                # Reset to optimal value (was drifted to 0.076)
+  alfa_fft: 0.0575
   ema_decay: 0.999
-  r1_gamma: 20.0                 # R1 gradient penalty weight (StyleGAN2) — prevents D mode collapse
-  d_train_ratio: 2               # Train D every 2nd step (50% of G's updates)
-  r1_interval: 16                # Lazy R1: apply penalty every 16th D update for VRAM efficiency
+  r1_gamma: 20.0          # R1 gradient penalty weight (StyleGAN2)
+  d_train_ratio: 2         # Train discriminator every 2nd generator step
+  r1_interval: 16          # Lazy R1: apply penalty every 16th D update
   load_model: null
-  
+
 trainer:
-  max_epochs: 80                 # Longer training for Mamba2 convergence
+  max_epochs: 80
   max_steps: -1
-  check_val_every_n_epoch: 3     # Validate every 3 epochs to reduce overhead
-  limit_val_batches: 0.1         # Light validation pass for faster epochs
-  log_every_n_steps: 50          # Reduce logging overhead
-  precision: 'bf16-mixed'       
-  accumulate_grad_batches: 8     # Effective batch = 2 × 8 = 16
-  gradient_clip_val: 1.0         
+  check_val_every_n_epoch: 3
+  limit_val_batches: 0.1
+  log_every_n_steps: 50
+  precision: 'bf16-mixed'
+  accumulate_grad_batches: 8   # Effective batch size = batch_size × 8
+  gradient_clip_val: 1.0
   every_n_train_steps: 500
-  accelerator: 'gpu' 
+  accelerator: 'gpu'
   devices: 1
   benchmark: true
-  optimizer_8bit: true            # 8-bit Adam: ~75% optimizer state savings
-  resume_from_checkpoint: null  # Fresh start from Epoch 23 weights (resets triggers/epoch)
-  
+  optimizer_8bit: true         # bitsandbytes AdamW8bit (~75 % memory savings)
+  resume_from_checkpoint: null
+
 dataset:
-  name: 'celeb'               
-  batch_size: 2                  # Micro-batch 2 for 6GB VRAM
+  name: 'celeb'
+  batch_size: 2                # Micro-batch for 6 GB VRAM
   resize: true
-  scale: 4                     
+  scale: 4
 
 evaluation:
-  mode: 'all'                  
+  mode: 'all'
   steps: [25]
-  posteriors: ['ddim']          
-  use_self_ensemble: false       # Faster evaluation; enable later for final reporting
+  posteriors: ['ddim']
+  use_self_ensemble: false
   benchmark_datasets: ['set5', 'set14', 'bsd100', 'urban100', 'manga109']
   benchmark_scales: [2, 3, 4]
   save_results: true
-  results_file: 'evaluation_results/hi_mambasr_v2_benchmarks.csv'
+  results_file: 'evaluation_results/hi_mambasr_benchmarks.csv'
   limit_test_batches: 0.1
 
 checkpoint:
-  monitor: 'val_LPIPS'        
-  dirpath: 'models/checkpoints/' 
-  save_top_k: 5                
+  monitor: 'val_LPIPS'
+  dirpath: 'models/checkpoints/'
+  save_top_k: 5
   mode: 'min'
-  save_last: true              
-  filename: 'Hi-MambaSR-v2-{epoch:02d}-{step}'
+  save_last: true
+  filename: 'Hi-MambaSR-{epoch:02d}-{step}'
 
-autoencoder: 'VAE'             
-feature_extractor: true        
+autoencoder: 'VAE'
+feature_extractor: true
 
 unet:
-  channels:
-    - 64
-    - 96
-    - 128
-    - 192
+  channels: [64, 96, 128, 192]
   use_swin: true
   use_mamba: true
   use_channel_attention: true
@@ -94,42 +81,38 @@ unet:
   scan_directions: 4
 
 diffusion:
-  timesteps: 500              
-  beta_type: 'cosine'          
-  posterior_type: 'ddpm' 
-  validation_timesteps: 25       # Faster validation sampling
+  timesteps: 500
+  beta_type: 'cosine'
+  posterior_type: 'ddpm'
+  validation_timesteps: 25
   validation_posterior_type: 'ddim'
 
 discriminator:
-  in_channels: 6               
-  channels:                      # 4 stages for better D/G capacity balance (~5M vs 13.4M)
-    - 64
-    - 128
-    - 256
-    - 512
+  in_channels: 6               # Concatenated SR/HR (3) + LR condition (3)
+  channels: [64, 128, 256, 512]
 
 outputs:
   validation_dir: 'outputs/validations'
 
 finetune:
-  enabled: true                    # Toggle adaptive fine-tuning on/off
-  monitor: 'val_CompositeScore'    # Intelligent multi-metric monitoring
-  mode: 'min'                      # Composite Score (lower is better)
-  patience: 3                      # Faster response for research iterations
-  lr_decay_factor: 0.5             # Multiply LR by this on each trigger
-  min_lr: 1.0e-6                   # Floor LR
-  max_triggers: 5                  # Increased for more granular refinement
-  adjust_loss_weights: true        # Shift losses based on diagnostics
-  perceptual_decay: 0.95           # Milder decay to preserve sharpness
-  color_boost: 1.25                # Adaptive color adjustment factor
-  edge_boost: 1.15                 # Adaptive structural adjustment factor
-  fft_boost: 1.15                  # Adaptive frequency adjustment factor
-  w_lpips: 1.0                     # Weight for LPIPS (Perceptual)
-  w_psnr: 0.05                     # Weight for PSNR (Distortion)
-  w_ssim: 0.5                      # Weight for SSIM (Structure)
-  w_color: 0.2                     # Weight for ColorDiff (Fidelity)
+  enabled: true
+  monitor: 'val_CompositeScore'
+  mode: 'min'
+  patience: 3
+  lr_decay_factor: 0.5
+  min_lr: 1.0e-6
+  max_triggers: 5
+  adjust_loss_weights: true
+  perceptual_decay: 0.95
+  color_boost: 1.25
+  edge_boost: 1.15
+  fft_boost: 1.15
+  w_lpips: 1.0
+  w_psnr: 0.05
+  w_ssim: 0.5
+  w_color: 0.2
   min_delta: 0.0001
 
 wandb:
-  project: 'Hi-MambaSR'        
+  project: 'Hi-MambaSR'
   entity: 'samarthya04-kiit-deemed-to-be-university'

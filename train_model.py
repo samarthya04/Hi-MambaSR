@@ -1,10 +1,9 @@
 """
 Hi-MambaSR Training Entry Point.
 
-This script manages the lifecycle of the Hi-MambaSR model, including:
-- Deterministic initialization for research reproducibility.
-- Distributed logging with fault-tolerant synchronization.
-- Automated architectural fine-tuning and weight serialization.
+This script manages the training lifecycle of the Hi-MambaSR model, including
+deterministic initialization for reproducibility, fault-tolerant distributed
+logging, and automated architectural fine-tuning with weight serialization.
 """
 
 import os
@@ -23,7 +22,7 @@ from scripts.exceptions import (
     UnknownModeException,
 )
 from scripts.model_config import model_selection
-from scripts.utilis import model_path
+from scripts.utils import model_path
 from scripts.adaptive_finetune import AdaptiveFineTuneCallback
 
 log = logging.getLogger(__name__)
@@ -125,27 +124,16 @@ def main(cfg) -> None:
     model = model_selection(cfg=cfg, device=device)
     train_loader, val_loader, test_loader = train_val_test_loader(cfg=cfg)
 
-    # Configure Checkpointing for Perceptual Fidelity (LPIPS — lower is better)
-    checkpoint_lpips = ModelCheckpoint(
-        monitor='val_LPIPS',
+    # Primary Checkpoint: Integrated Composite Score (Perception + Structure + Color)
+    checkpoint_composite = ModelCheckpoint(
+        monitor='val_CompositeScore',
         dirpath=cfg.checkpoint.dirpath,
-        filename="Hi-MambaSR-{epoch:02d}-{step}",
+        filename='Hi-MambaSR-{epoch:02d}-comp{val_CompositeScore:.4f}',
         save_top_k=cfg.checkpoint.save_top_k,
-        mode='min',
+        mode='min',  # Lower is better for the composite formula
         save_last=True,
         auto_insert_metric_name=False,
-    )
-
-    # Secondary checkpoint: Distortion Fidelity (PSNR — higher is better)
-    # Useful for paper ablations: best perceptual vs best distortion checkpoint.
-    checkpoint_psnr = ModelCheckpoint(
-        monitor='val_PSNR',
-        dirpath=cfg.checkpoint.dirpath,
-        filename="Hi-MambaSR-PSNR-{epoch:02d}-{step}",
-        save_top_k=2,
-        mode='max',
-        save_last=False,  # Only LPIPS callback manages last.ckpt
-        auto_insert_metric_name=False,
+        save_weights_only=False  # Save full state for seamless research resumption
     )
 
     every_n_train_steps = cfg.trainer.get("every_n_train_steps", 2000)
@@ -163,28 +151,25 @@ def main(cfg) -> None:
     lr_monitor = LearningRateMonitor(logging_interval='step')
 
     # Build callback list
-    callbacks = [checkpoint_lpips, checkpoint_psnr, periodic_checkpoint, lr_monitor]
+    callbacks = [checkpoint_composite, periodic_checkpoint, lr_monitor]
 
     # Adaptive Fine-Tuning: auto-triggers when validation metric plateaus
     ft_cfg = cfg.get('finetune', {})
     if ft_cfg.get('enabled', False):
         finetune_cb = AdaptiveFineTuneCallback(
-            monitor=ft_cfg.get('monitor', 'val_LPIPS'),
+            monitor=ft_cfg.get('monitor', 'val_CompositeScore'),
             mode=ft_cfg.get('mode', 'min'),
             patience=ft_cfg.get('patience', 3),
             lr_decay_factor=ft_cfg.get('lr_decay_factor', 0.5),
             min_lr=ft_cfg.get('min_lr', 1e-6),
             max_triggers=ft_cfg.get('max_triggers', 3),
             adjust_loss_weights=ft_cfg.get('adjust_loss_weights', True),
-            perceptual_decay=ft_cfg.get('perceptual_decay', 0.8),
-            color_boost=ft_cfg.get('color_boost', 1.25),
-            edge_boost=ft_cfg.get('edge_boost', 1.15),
-            fft_boost=ft_cfg.get('fft_boost', 1.15),
-            min_delta=ft_cfg.get('min_delta', 1e-4),
+            # Composite formula weights
             w_lpips=ft_cfg.get('w_lpips', 1.0),
-            w_psnr=ft_cfg.get('w_psnr', 0.01),
+            w_psnr=ft_cfg.get('w_psnr', 0.05),
             w_ssim=ft_cfg.get('w_ssim', 0.5),
-            w_color=ft_cfg.get('w_color', 0.1),
+            w_color=ft_cfg.get('w_color', 0.2),
+            window_size=ft_cfg.get('window_size', 10),
         )
         callbacks.append(finetune_cb)
         log.info(
@@ -216,9 +201,9 @@ def main(cfg) -> None:
         trainer.fit(model, train_loader, val_loader, ckpt_path=ckpt_path)
         
         # Phase 2: Post-Train State Recovery
-        best_ckpt_path = checkpoint_lpips.best_model_path
+        best_ckpt_path = checkpoint_composite.best_model_path
         if not best_ckpt_path:
-            best_ckpt_path = checkpoint_lpips.last_model_path
+            best_ckpt_path = checkpoint_composite.last_model_path
 
         if best_ckpt_path:
             try:
