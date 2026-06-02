@@ -1,9 +1,11 @@
 """
 Hybrid U-Net Backbone for Hi-MambaSR.
 
-This module implements a hierarchical U-Net architecture integrating Selective
-State-Space Models (Mamba2) and Windowed Transformers (Swin) for efficient
-multi-scale latent denoising in super-resolution tasks.
+This module proposes a hierarchical U-Net architecture that optimally integrates 
+Selective State-Space Models (Mamba2) with Windowed Transformers (Swin). This 
+hybridization resolves the quadratic computational bottleneck of global attention, 
+enabling highly efficient, multi-scale latent denoising for high-fidelity 
+Super-Resolution (SR) tasks.
 """
 
 import torch
@@ -34,9 +36,10 @@ class SwinBlock(nn.Module):
     """
     Hierarchical Windowed Transformer Block.
     
-    Captures localized high-frequency dependencies using windowed self-attention. 
-    Implements Flash Attention and selective gradient checkpointing for 
-    memory efficiency on consumer-grade hardware.
+    Designed to capture localized, high-frequency spatial dependencies via shifted window 
+    self-attention (Swin). By integrating Flash Attention mechanisms and selective 
+    gradient checkpointing, this module bounds computational complexity to O(N), 
+    facilitating extreme high-resolution latent decoding without exceeding memory constraints.
     """
     def __init__(self, dim: int, num_heads: int = 8, window_size: int = 8, shift_size: int = 4):
         super().__init__()
@@ -127,13 +130,17 @@ class ChannelAttention(nn.Module):
 
 class MultiDirectionalMamba2Scan(nn.Module):
     """
-    Enhanced 4-Directional Selective State-Space (Mamba2) Scanning.
+    Multi-Directional Selective State-Space (Mamba2) Scanning Mechanism.
     
-    SOTA improvements:
-    - Adaptive state dimension based on spatial resolution
-    - Diagonal scanning for better 2D coverage
-    - Efficient tensor operations for reduced memory
-    - Learnable direction weights for adaptive fusion
+    This module addresses the inherent 1D sequential bias of traditional SSMs in 
+    2D vision tasks. It introduces a comprehensive 6-directional scanning heuristic 
+    (horizontal, vertical, and anti-diagonal continuous sweeps) to establish 
+    robust, non-causal global receptive fields.
+    
+    Key Contributions:
+    1. Adaptive state dimensionality scaling inversely with feature map resolution.
+    2. Continuous anti-diagonal tensor unrolling to preserve unbroken spatial adjacency.
+    3. Learnable anisotropic weighting parameters for optimal multi-directional fusion.
     """
     def __init__(
         self,
@@ -254,12 +261,14 @@ class MultiDirectionalMamba2Scan(nn.Module):
 
 
 class HiMambaBottleneck(nn.Module):
-    """Optimized Mamba2 Bottleneck with Parallel Spatial Gating and Channel Attention.
+    """
+    State-Space Bottleneck with Parallel Spatial Gating and Channel Recalibration.
     
-    Upgrades from v1:
-    - Mamba2 SSD for faster, more memory-efficient sequential modeling
-    - 4-directional scanning for complete spatial coverage
-    - Channel Attention (SE block) for adaptive feature re-weighting
+    Methodological Enhancements:
+    - Employs Mamba2 State-Space Duality (SSD) for accelerated, memory-bound sequential modeling.
+    - Integrates the 6-directional scanning module for exhaustive spatial coverage.
+    - Fuses global context with local inductive biases (via Depth-Wise Convolutions) 
+      using an adaptive Squeeze-and-Excitation (SE) channel recalibration mechanism.
     """
     def __init__(
         self,

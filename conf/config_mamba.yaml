@@ -9,39 +9,39 @@ use_perceptual_loss: true
 
 model:
   name: 'Hi-MambaSR'
-  lr: 9.33e-05
-  alfa_perceptual: 0.08
-  alfa_adv: 0.02
-  alfa_color: 0.25
-  alfa_edge: 0.0575
-  alfa_lat_reg: 5e-4
-  alfa_fft: 0.0575
+  lr: 2.0e-04                  # Base LR (cosine-annealed after warmup)
+  alfa_perceptual: 0.02         # VGG/LPIPS perceptual (auto-ramped from 0 via phased warmup)
+  alfa_adv: 0.005               # Adversarial loss (auto-ramped from 0 via phased warmup)
+  alfa_color: 0.05              # Pixel-space color L1 (always active)
+  alfa_edge: 0.05               # Sobel edge loss (auto-ramped from 0 via phased warmup)
+  alfa_lat_reg: 5e-4            # Latent regularization (auto-ramped from 0 via phased warmup)
+  alfa_fft: 0.01                # Frequency supervision (always active)
   ema_decay: 0.999
-  r1_gamma: 20.0          # R1 gradient penalty weight (StyleGAN2)
-  d_train_ratio: 2         # Train discriminator every 2nd generator step
-  r1_interval: 16          # Lazy R1: apply penalty every 16th D update
+  r1_gamma: 20.0
+  d_train_ratio: 2
+  r1_interval: 16
   load_model: null
 
 trainer:
-  max_epochs: 80
+  max_epochs: 500
   max_steps: -1
-  check_val_every_n_epoch: 3
-  limit_val_batches: 0.1
+  check_val_every_n_epoch: 10   # Less frequent validation = more training throughput
+  limit_val_batches: 1.0
   log_every_n_steps: 50
   precision: 'bf16-mixed'
-  accumulate_grad_batches: 8   # Effective batch size = batch_size × 8
+  accumulate_grad_batches: 8
   gradient_clip_val: 1.0
-  every_n_train_steps: 500
+  every_n_train_steps: 1000
   accelerator: 'gpu'
   devices: 1
   benchmark: true
-  optimizer_8bit: true         # bitsandbytes AdamW8bit (~75 % memory savings)
-  resume_from_checkpoint: null
+  optimizer_8bit: true
+  resume_from_checkpoint: 'models/checkpoints/last-v1.ckpt'
 
 dataset:
-  name: 'celeb'
-  batch_size: 2                # Micro-batch for 6 GB VRAM
-  resize: true
+  name: 'div2k'
+  batch_size: 2                 # Micro-batch for 6 GB VRAM
+  resize: false
   scale: 4
 
 evaluation:
@@ -56,7 +56,7 @@ evaluation:
   limit_test_batches: 0.1
 
 checkpoint:
-  monitor: 'val_LPIPS'
+  monitor: 'val_CompositeScore'  # Aligned with ModelCheckpoint in train_model.py
   dirpath: 'models/checkpoints/'
   save_top_k: 5
   mode: 'min'
@@ -95,23 +95,18 @@ outputs:
   validation_dir: 'outputs/validations'
 
 finetune:
-  enabled: true
+  enabled: false                # Enable after Phase 1 converges (epoch ~100+)
   monitor: 'val_CompositeScore'
   mode: 'min'
-  patience: 3
+  patience: 5
   lr_decay_factor: 0.5
   min_lr: 1.0e-6
   max_triggers: 5
   adjust_loss_weights: true
-  perceptual_decay: 0.95
-  color_boost: 1.25
-  edge_boost: 1.15
-  fft_boost: 1.15
   w_lpips: 1.0
   w_psnr: 0.05
   w_ssim: 0.5
   w_color: 0.2
-  min_delta: 0.0001
 
 wandb:
   project: 'Hi-MambaSR'

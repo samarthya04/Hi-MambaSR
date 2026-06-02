@@ -57,6 +57,9 @@ class HiMambaSR(pl.LightningModule):
         r1_gamma: float = 10.0,
         d_train_ratio: int = 2,
         r1_interval: int = 16,
+        # Phased loss warm-up schedule (epoch ranges)
+        loss_warmup_start: int = 30,     # Epoch to begin ramping perceptual/adversarial
+        loss_warmup_end: int = 80,       # Epoch at which full loss weights are active
     ) -> None:
         super(HiMambaSR, self).__init__()
         self.save_hyperparameters(ignore=["ae", "discriminator", "unet", "diffusion", "vgg_loss"])
@@ -67,7 +70,8 @@ class HiMambaSR(pl.LightningModule):
         self.diffusion = diffusion
         self.vgg_loss = vgg_loss
 
-        # L1 objective minimizes pixel-level distortion; sharper than MSE for SISR.
+        # Spatial-domain L1 objective to bound pixel-level distortion. 
+        # Empirically demonstrated to yield sharper edge preservation compared to L2 (MSE) formulations in SISR.
         self.content_loss = nn.L1Loss()
         self.adversarial_loss = nn.BCEWithLogitsLoss()
         self.lpips = LearnedPerceptualImagePatchSimilarity(net_type="alex", normalize=True)
@@ -105,12 +109,15 @@ class HiMambaSR(pl.LightningModule):
         self.automatic_optimization = False
         self.test_step_outputs = []
         
-        # Memory Optimization: Enable slicing and tiling for high-resolution latent decoding.
+        # Memory Bounded Execution: Enable latent slicing and spatial tiling to circumvent 
+        # quadratic memory scaling during extreme high-resolution decoding.
         self.ae.enable_slicing()
         self.ae.enable_tiling()
         
-        # Memory Optimization: EMA generator is maintained on CPU during training 
-        # to reduce GPU memory pressure (approx. 734MB VRAM savings).
+        # Host-Device Memory Orchestration: The Exponential Moving Average (EMA) generator 
+        # is systematically offloaded to CPU memory during active training phases. 
+        # This architectural decision strictly bounds GPU memory overhead, facilitating 
+        # batch-level gradient accumulation on constrained hardware profiles.
         self.ema_generator = copy.deepcopy(self.generator).cpu()
         self.ema_generator.eval()
         for p in self.ema_generator.parameters():
@@ -120,6 +127,14 @@ class HiMambaSR(pl.LightningModule):
         self.ema_mean = 0.5
         self.s = 0
         
+        # Phased loss warm-up: store target weights and schedule
+        self._target_alfa_perceptual = alfa_perceptual
+        self._target_alfa_adv = alfa_adv
+        self._target_alfa_edge = alfa_edge
+        self._target_alfa_lat_reg = alfa_lat_reg
+        self._loss_warmup_start = loss_warmup_start
+        self._loss_warmup_end = loss_warmup_end
+
         self._register_sobel_kernels()
         self._register_fft_buffers()
         self._register_hfen_kernels()
@@ -255,8 +270,9 @@ class HiMambaSR(pl.LightningModule):
         with torch.no_grad():
             x_out = self.ae.decode(x_gen.to(torch.float32) / self.ae.config.scaling_factor).sample.to(x_lat.dtype)
             
-        # The generator predicts the full HR latent; decoding produces the full HR image.
-        # Adding a pixel-space residual here causes saturation (double-exposure).
+        # Note: The generator synthesizes the complete HR latent space representation.
+        # Direct pixel-space residual addition (commonly used in CNN SR models) is omitted 
+        # here to prevent exposure saturation and out-of-distribution manifold shifts during decoding.
         return x_out
 
     def micro_batch_decode(self, latent_tensor: torch.Tensor, micro_batch_size: int = 1) -> torch.Tensor:
@@ -335,8 +351,28 @@ class HiMambaSR(pl.LightningModule):
             
         return F.l1_loss(sr_mag * freq_weight, hr_mag * freq_weight)
 
+    def _get_loss_warmup_factor(self) -> float:
+        """Smooth ramp from 0→1 over [loss_warmup_start, loss_warmup_end] epochs."""
+        epoch = self.current_epoch
+        if epoch < self._loss_warmup_start:
+            return 0.0
+        if epoch >= self._loss_warmup_end:
+            return 1.0
+        progress = (epoch - self._loss_warmup_start) / max(1, self._loss_warmup_end - self._loss_warmup_start)
+        # Smooth cosine ramp (avoids gradient shock from linear ramp)
+        return 0.5 * (1.0 - float(torch.cos(torch.tensor(progress * 3.14159))))
+
     def training_step(self, batch: dict, batch_idx: int):
         lr_img, hr_img = batch["lr"], batch["hr"]
+
+        # --- Phased Loss Warm-Up ---
+        # Smoothly ramp perceptual/adversarial/edge/latent-reg losses from 0 to target
+        # Prevents early-training gradient shock and late-training plateau from pure L1
+        warmup_f = self._get_loss_warmup_factor()
+        self.alfa_perceptual = self._target_alfa_perceptual * warmup_f
+        self.alfa_adv = self._target_alfa_adv * warmup_f
+        self.alfa_edge = self._target_alfa_edge * warmup_f
+        self.alfa_lat_reg = self._target_alfa_lat_reg * warmup_f
         
         # --- Data Augmentation (Random Flips) ---
         if torch.rand(1).item() > 0.5:
@@ -384,8 +420,9 @@ class HiMambaSR(pl.LightningModule):
         # Applied in latent space for VRAM efficiency (4-ch 32×32 vs 3-ch 512×512)
         l_fft = self.calculate_fft_loss(x_gen_0, x0_lat)
         
-        # Micro-Batch Decode for Perceptual Loss (with Skip Connection)
-        # Micro-Batch Decode for Perceptual Loss
+        # Sequential Micro-Batch Decoding
+        # Transforms batched latents into RGB space sequentially to bound peak memory 
+        # allocation prior to perceptual (VGG/LPIPS) feature extraction.
         sr_decoded = self.micro_batch_decode(x_gen_0)
         # The generator predicts the full HR latent (x0_lat); decoding produces the HR image.
         # Removing the skip connection addition to prevent 10dB PSNR saturation artifacts.
@@ -426,7 +463,7 @@ class HiMambaSR(pl.LightningModule):
         
         if is_accumulation_step:
             # Diagnostics: Capture total gradient norm before clipping
-            g_norm = torch.nn.utils.clip_grad_norm_(self.generator.parameters(), max_norm=1e6)
+            g_norm = torch.nn.utils.clip_grad_norm_(self.generator.parameters(), max_norm=1e6).detach()
             self.log("grad/g_norm", g_norm, on_step=True, prog_bar=False)
             
             self.clip_gradients(optimizer_g, gradient_clip_val=self._gradient_clip_val, gradient_clip_algorithm="norm")
@@ -460,11 +497,11 @@ class HiMambaSR(pl.LightningModule):
         }, prog_bar=True, batch_size=lr_img.shape[0])
         self.calculate_ema_noise_step(pred_fake_for_g.detach(), torch.ones_like(pred_fake_for_g))
 
-        # --- DISCRIMINATOR UPDATE ---
-        # Train D every `d_train_ratio` steps to prevent mode collapse.
-        # Previously D was either never trained (bug) or trained every step (collapsed).
-        # With ratio=2, D gets 50% of the updates G gets — empirically stable.
-        # Guard: skip D entirely when alfa_adv=0.0 (e.g. during tiny overfit test)
+        # --- Adversarial Optimization Phase ---
+        # The discriminator undergoes gradient updates at an alternating frequency defined 
+        # by `d_train_ratio`. This asymmetric update schedule prevents discriminator 
+        # over-convergence and subsequent generator mode collapse, a known instability 
+        # in joint diffusion-GAN training paradigms.
         d_loss = torch.tensor(0.0, device=self.device)
         if self.alfa_adv > 0 and batch_idx % self._d_train_ratio == 0:
             self.toggle_optimizer(optimizer_d)
@@ -500,13 +537,13 @@ class HiMambaSR(pl.LightningModule):
             d_is_accum = (batch_idx // self._d_train_ratio + 1) % self.accumulate_grad_batches == 0
             if d_is_accum or is_accumulation_step:
                 # Diagnostics: Capture total gradient norm
-                d_norm = torch.nn.utils.clip_grad_norm_(self.discriminator.parameters(), max_norm=1e6)
+                d_norm = torch.nn.utils.clip_grad_norm_(self.discriminator.parameters(), max_norm=1e6).detach()
                 self.log("grad/d_norm", d_norm, on_step=True, prog_bar=False)
                 
                 # Grad Ratio: Detect Adversarial Imbalance
                 if 'g_norm' in locals() or hasattr(self, '_last_g_norm'):
                     current_g_norm = g_norm if 'g_norm' in locals() else self._last_g_norm
-                    self.log("grad/ratio", d_norm / (current_g_norm + 1e-8), on_step=True)
+                    self.log("grad/ratio", d_norm / (current_g_norm + 1e-8), on_step=True, on_epoch=True)
                 self._last_d_norm = d_norm
                 
                 self.clip_gradients(optimizer_d, gradient_clip_val=self._gradient_clip_val, gradient_clip_algorithm="norm")
@@ -545,7 +582,7 @@ class HiMambaSR(pl.LightningModule):
             opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.lr, betas=self.betas, weight_decay=1e-4)
         
         t_max = self.trainer.max_epochs 
-        warmup_epochs = max(1, t_max // 10)
+        warmup_epochs = max(1, t_max // 25)  # ~20 epochs warmup for 500 total
         
         warmup_g = torch.optim.lr_scheduler.LinearLR(opt_g, start_factor=0.01, end_factor=1.0, total_iters=warmup_epochs)
         cosine_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=t_max - warmup_epochs, eta_min=1e-7)
@@ -636,7 +673,8 @@ class HiMambaSR(pl.LightningModule):
             with torch.no_grad():
                 scale = self.ae.config.scaling_factor
                 lr_lat = self.ae.encode(lr_img).latent_dist.mode().detach() * scale
-                sr_ema = self.ema_generator.to(self.device)(lr_lat, torch.zeros_like(lr_lat), torch.zeros(lr_lat.shape[0], device=self.device, dtype=torch.long))
+                target_shape = (lr_lat.shape[0], lr_lat.shape[1], lr_lat.shape[2] * self._scale, lr_lat.shape[3] * self._scale)
+                sr_ema = self.ema_generator.to(self.device)(lr_lat, torch.zeros(target_shape, device=self.device, dtype=lr_lat.dtype), torch.zeros(lr_lat.shape[0], device=self.device, dtype=torch.long))
                 sr_ema_decoded = self.micro_batch_decode(sr_ema)
                 sr_img_perc = F.interpolate(sr_img, size=(256, 256), mode='bilinear', align_corners=False)
                 sr_ema_perc = F.interpolate(sr_ema_decoded, size=(256, 256), mode='bilinear', align_corners=False)
@@ -650,6 +688,19 @@ class HiMambaSR(pl.LightningModule):
                     if history: ema_gap = history[-1]
                     break
 
+        # Compute Composite Score inline so ModelCheckpoint always has access,
+        # regardless of whether AdaptiveFineTuneCallback is active.
+        # Formula mirrors adaptive_finetune.py defaults: lower is better.
+        _w_lpips, _w_psnr, _w_ssim, _w_color = 1.0, 0.05, 0.5, 0.2
+        psnr_score = max(0.0, (40.0 - val_psnr) / 40.0)
+        ssim_score = max(0.0, 1.0 - val_ssim)
+        val_composite = (
+            _w_lpips * val_lpips +
+            _w_psnr  * psnr_score * 10.0 +
+            _w_ssim  * ssim_score +
+            _w_color * val_color_diff
+        )
+
         self.log_dict({
             "val_PSNR": val_psnr, 
             "val_PSNR_RGB": val_psnr_rgb,
@@ -657,7 +708,8 @@ class HiMambaSR(pl.LightningModule):
             "val_LPIPS": val_lpips,
             "val_ColorDiff": val_color_diff,
             "val_HFEN": val_hfen,
-            "val_EMA_Gap": ema_gap
+            "val_EMA_Gap": ema_gap,
+            "val_CompositeScore": val_composite,
         }, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=hr_img.shape[0])
 
         # Reuse already-computed values — no second loop needed
@@ -682,24 +734,20 @@ class HiMambaSR(pl.LightningModule):
                 print(f"[Validation] Failed to save local snapshot: {e}")
 
             try:
-                if self.logger and hasattr(self.logger, "experiment") and self.logger.experiment:
-                    self.logger.experiment.log({"val_samples": wandb.Image(img_grid)})
+                # self.logger is a list [WandbLogger, CSVLogger] — index into it
+                loggers = self.logger if isinstance(self.logger, list) else [self.logger]
+                for lgr in loggers:
+                    if hasattr(lgr, "experiment") and lgr.experiment and hasattr(lgr.experiment, "log"):
+                        lgr.experiment.log({"val_samples": wandb.Image(img_grid)})
+                        break  # Only log once (to WandB)
             except Exception as e:
                 print(f"[Validation] W&B Image logging skipped: {e}")
-
-        self.log_dict({
-            "val_PSNR": val_psnr, 
-            "val_PSNR_RGB": val_psnr_rgb,
-            "val_SSIM": val_ssim, 
-            "val_LPIPS": val_lpips,
-            "val_ColorDiff": val_color_diff,
-        }, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=hr_img.shape[0])
 
         # --- Formatted Console Validation Summary ---
         if batch_idx == 0:
             # Extract Adaptive Fine-Tuning or Checkpoint monitor status
             best_score = None
-            monitored_metric = "val_LPIPS"  # Fallback
+            monitored_metric = "val_CompositeScore"  # Matches ModelCheckpoint monitor
 
             # Try to find AdaptiveFineTuneCallback first
             for cb in self.trainer.callbacks:
@@ -723,6 +771,7 @@ class HiMambaSR(pl.LightningModule):
                 "val_PSNR": val_psnr, "val_PSNR_RGB": val_psnr_rgb,
                 "val_SSIM": val_ssim, "val_LPIPS": val_lpips,
                 "val_ColorDiff": val_color_diff,
+                "val_CompositeScore": val_composite,
             }
             current_score = metric_map.get(monitored_metric)
             if current_score is None:
@@ -735,7 +784,7 @@ class HiMambaSR(pl.LightningModule):
             if best_score is not None:
                 best_score = float(best_score)
                 # For 'min' mode metrics (LPIPS, ColorDiff) lower is better
-                is_min = monitored_metric in ("val_LPIPS", "val_ColorDiff")
+                is_min = monitored_metric in ("val_LPIPS", "val_ColorDiff", "val_CompositeScore")
                 improved = (current_score < best_score) if is_min else (current_score > best_score)
                 status = "✓ New Best" if improved else "✗ No Improvement"
             else:

@@ -82,16 +82,21 @@ download_celeb() {
     echo "=== Downloading CelebA-HQ ==="
     local ZIP="$DATA_DIR/celeb_a_hq.zip"
 
+    if [[ -d "$DATA_DIR/celeb/train/X4/HR" ]]; then
+        echo "  CelebA-HQ dataset already prepared, skipping."
+        return 0
+    fi
+
     if [[ ! -f "$ZIP" ]]; then
-        curl -L -o "$ZIP" "$CELEB_URL"
+        curl -C - -L -o "$ZIP" "$CELEB_URL"
     else
         echo "  Zip already exists, skipping download."
     fi
 
     echo "  Extracting..."
+    rm -rf "$DATA_DIR/celeb" "$DATA_DIR/celeba_hq_256"
     unzip -oq "$ZIP" "celeba_hq_256/*" -d "$DATA_DIR"
 
-    rm -rf "$DATA_DIR/celeb"
     echo "  Splitting into train / val / test..."
     python scripts/data_scripts/divide_data_celeb.py
 
@@ -106,14 +111,19 @@ download_set14() {
     echo "=== Downloading Set14 ==="
     local ZIP="$DATA_DIR/set14dataset.zip"
 
+    if [[ -d "$DATA_DIR/Set14/X4/LR" ]] && [[ $(find "$DATA_DIR/Set14/X4/LR" -type f | wc -l) -eq 14 ]]; then
+        echo "  Set14 dataset already prepared, skipping."
+        return 0
+    fi
+
     if [[ ! -f "$ZIP" ]]; then
-        curl -L -o "$ZIP" "$SET14_URL"
+        curl -C - -L -o "$ZIP" "$SET14_URL"
     else
         echo "  Zip already exists, skipping download."
     fi
 
     echo "  Extracting..."
-    mkdir -p "$DATA_DIR/set14"
+    rm -rf "$DATA_DIR/Set14" "$DATA_DIR/set14"
     unzip -oq "$ZIP" "Set14/*" -d "$DATA_DIR"
 
     echo "  Organising into HR / LR directories..."
@@ -130,6 +140,7 @@ download_set14() {
 
     for key in "${!DIRS[@]}"; do
         for file in "$DATA_DIR/Set14/$key"/*; do
+            [[ -e "$file" ]] || continue
             if [[ $file == *_HR.png ]]; then
                 dest="$DATA_DIR/Set14/${DIRS[$key]}/HR"
                 n=$(ls -1q "$dest" | wc -l)
@@ -157,28 +168,37 @@ download_urban() {
     echo "=== Downloading Urban100 ==="
     local ZIP="$DATA_DIR/urban100.zip"
 
+    if [[ -d "$DATA_DIR/Urban100/X4/LR" ]] && [[ $(find "$DATA_DIR/Urban100/X4/LR" -type f | wc -l) -eq 100 ]]; then
+        echo "  Urban100 dataset already prepared, skipping."
+        return 0
+    fi
+
     if [[ ! -f "$ZIP" ]]; then
-        curl -L -o "$ZIP" "$URBAN_URL"
+        curl -C - -L -o "$ZIP" "$URBAN_URL"
     else
         echo "  Zip already exists, skipping download."
     fi
 
     echo "  Extracting..."
+    rm -rf "$DATA_DIR/Urban100" "$DATA_DIR/urban100" "$DATA_DIR/Urban 100"
     unzip -oq "$ZIP" "Urban 100/*" -d "$DATA_DIR"
 
-    mkdir -p "$DATA_DIR/urban100"/{X2,X4}/{HR,LR}
+    mkdir -p "$DATA_DIR/Urban100"/{X2,X4}/{HR,LR}
 
-    mv "$DATA_DIR/Urban 100/X2 Urban100/X2/HIGH X2 Urban"/* "$DATA_DIR/urban100/X2/HR/"
-    mv "$DATA_DIR/Urban 100/X2 Urban100/X2/LOW X2 Urban"/*  "$DATA_DIR/urban100/X2/LR/"
-    mv "$DATA_DIR/Urban 100/X4 Urban100/X4/HIGH x4 URban100"/* "$DATA_DIR/urban100/X4/HR/"
-    mv "$DATA_DIR/Urban 100/X4 Urban100/X4/LOW x4 URban100"/*  "$DATA_DIR/urban100/X4/LR/"
+    mv "$DATA_DIR/Urban 100/X2 Urban100/X2/HIGH X2 Urban"/* "$DATA_DIR/Urban100/X2/HR/"
+    mv "$DATA_DIR/Urban 100/X2 Urban100/X2/LOW X2 Urban"/*  "$DATA_DIR/Urban100/X2/LR/"
+    mv "$DATA_DIR/Urban 100/X4 Urban100/X4/HIGH x4 URban100"/* "$DATA_DIR/Urban100/X4/HR/"
+    mv "$DATA_DIR/Urban 100/X4 Urban100/X4/LOW x4 URban100"/*  "$DATA_DIR/Urban100/X4/LR/"
     rm -rf "$DATA_DIR/Urban 100"
 
     echo "  Renaming files..."
-    for d in "$DATA_DIR/urban100"/{X2,X4}/{HR,LR}; do
+    for d in "$DATA_DIR/Urban100"/{X2,X4}/{HR,LR}; do
         for file in "$d"/*; do
+            [[ -e "$file" ]] || continue
             new_name=$(echo "$file" | sed -E 's/img_([0-9]+)_.*/\1.png/')
-            mv "$file" "$new_name"
+            if [[ "$file" != "$new_name" ]]; then
+                mv "$file" "$new_name"
+            fi
         done
     done
 
@@ -193,13 +213,19 @@ download_realsr() {
     echo "=== Downloading RealSR v3 ==="
     local ZIP="$DATA_DIR/realsr-v3.zip"
 
+    if [[ -d "$DATA_DIR/realsr_canon/train/X4/LR" ]]; then
+        echo "  RealSR v3 dataset already prepared, skipping."
+        return 0
+    fi
+
     if [[ ! -f "$ZIP" ]]; then
-        curl -L -o "$ZIP" "$REALSR_URL"
+        curl -C - -L -o "$ZIP" "$REALSR_URL"
     else
         echo "  Zip already exists, skipping download."
     fi
 
     echo "  Extracting..."
+    rm -rf "$DATA_DIR/realsr_canon" "$DATA_DIR/realsr_nikon" "$DATA_DIR/RealSR(V3)"
     unzip -oq "$ZIP" "RealSR(V3)/*" -d "$DATA_DIR"
 
     mkdir -p "$DATA_DIR/realsr_canon"/{train,test}
@@ -217,6 +243,7 @@ download_realsr() {
     for key in "${!DIRS[@]}"; do
         mkdir -p "$DATA_DIR/RealSR(V3)/${DIRS[$key]}"/{HR,LR}
         for file in "$DATA_DIR/RealSR(V3)/$key"/*; do
+            [[ -e "$file" ]] || continue
             if [[ $file == *_HR*.png ]]; then
                 dest="$DATA_DIR/RealSR(V3)/${DIRS[$key]}/HR"
                 n=$(ls -1q "$dest" | wc -l)
@@ -246,13 +273,22 @@ download_div2k() {
     echo "=== Downloading DIV2K ==="
     local ZIP="$DATA_DIR/div2k.zip"
 
+    if [[ -d "$DATA_DIR/div2k/train/X4/LR" ]]; then
+        echo "  DIV2K dataset already prepared, skipping."
+        return 0
+    fi
+
     if [[ ! -f "$ZIP" ]]; then
-        curl -L -o "$ZIP" "$DIV2K_URL"
+        curl -C - -L -o "$ZIP" "$DIV2K_URL"
+    elif [[ $(stat -c%s "$ZIP") -lt 1000000 ]]; then
+        # If it's too small, resume it
+        curl -C - -L -o "$ZIP" "$DIV2K_URL"
     else
         echo "  Zip already exists, skipping download."
     fi
 
     echo "  Extracting..."
+    rm -rf "$DATA_DIR/div2k" "$DATA_DIR/Dataset"
     unzip -oq "$ZIP" "Dataset/*" -d "$DATA_DIR"
 
     mkdir -p "$DATA_DIR/div2k"/{train,test}
@@ -267,6 +303,7 @@ download_div2k() {
 
     for key in "${!LR_DIRS[@]}"; do
         for file in "$DATA_DIR/Dataset/$key"/*; do
+            [[ -e "$file" ]] || continue
             dest="$DATA_DIR/Dataset/${LR_DIRS[$key]}"
             fname=$(basename "$file")
             new_name="${fname%??.png}.png"
@@ -275,12 +312,14 @@ download_div2k() {
     done
 
     for file in "$DATA_DIR/Dataset/DIV2K_train_HR"/*; do
+        [[ -e "$file" ]] || continue
         fname=$(basename "$file")
         cp "$file" "$DATA_DIR/Dataset/train/X2/HR/$fname"
         cp "$file" "$DATA_DIR/Dataset/train/X4/HR/$fname"
     done
 
     for file in "$DATA_DIR/Dataset/DIV2K_valid_HR"/*; do
+        [[ -e "$file" ]] || continue
         fname=$(basename "$file")
         cp "$file" "$DATA_DIR/Dataset/test/X2/HR/$fname"
         cp "$file" "$DATA_DIR/Dataset/test/X4/HR/$fname"

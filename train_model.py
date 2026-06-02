@@ -169,6 +169,11 @@ def main(cfg) -> None:
             w_psnr=ft_cfg.get('w_psnr', 0.05),
             w_ssim=ft_cfg.get('w_ssim', 0.5),
             w_color=ft_cfg.get('w_color', 0.2),
+            # Fine-tuning boosters & decays
+            color_boost=ft_cfg.get('color_boost', 1.25),
+            edge_boost=ft_cfg.get('edge_boost', 1.15),
+            fft_boost=ft_cfg.get('fft_boost', 1.15),
+            perceptual_decay=ft_cfg.get('perceptual_decay', 0.95),
             window_size=ft_cfg.get('window_size', 10),
         )
         callbacks.append(finetune_cb)

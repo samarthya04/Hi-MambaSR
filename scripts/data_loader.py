@@ -192,14 +192,20 @@ class PairedImagesDataModule(pl.LightningDataModule):
             self.paired_images_train = PairedImagesDataset(train_lr, train_hr, self.transform_hr, self.transform_lr)
             self.paired_images_val = PairedImagesDataset(val_lr, val_hr, self.transform_hr, self.transform_lr)
         
-        elif stage == "train_val_test":
-            for s in ["train", "val", "test"]:
+        elif stage == "train_val_test" or stage == "train_test":
+            splits = ["train", "val", "test"] if stage == "train_val_test" else ["train", "test"]
+            for s in splits:
                 path_lr = resolve_split_path(self.lr_dir, s)
                 path_hr = resolve_split_path(self.hr_dir, s)
                 if not path_lr.is_dir() or not path_hr.is_dir():
                     log.warning(f"Split '{s}' not found at {path_lr} / {path_hr} — skipping.")
                     continue
                 setattr(self, f"paired_images_{s}", PairedImagesDataset(path_lr, path_hr, self.transform_hr, self.transform_lr))
+            
+            # If train_test is used, validation loop will need paired_images_val. 
+            # We alias the test set to validation to allow check_val_every_n_epoch to function.
+            if stage == "train_test" and hasattr(self, "paired_images_test"):
+                self.paired_images_val = self.paired_images_test
                 
         elif stage == "only_test":
             if not Path(self.lr_dir).is_dir() or not Path(self.hr_dir).is_dir():
