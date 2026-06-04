@@ -19,16 +19,14 @@ env/
 *.swp
 *.swo
 *~
-test_*.py
 
-# Training artifacts (large files — do NOT commit)
-models/
+# Training artefacts (large files — do NOT commit)
+models/checkpoints/
 logs/
 wandb/
 outputs/
 evaluation_results/
-training.log
-training_output.log
+*.log
 
 # Data (too large for git)
 data/
