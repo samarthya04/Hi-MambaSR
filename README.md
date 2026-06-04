@@ -312,3 +312,4 @@ The framework is designed for consumer-grade GPUs.  Measured peak VRAM:
 ## License
 
 This project is licensed under the MIT License — see [LICENSE](LICENSE) for details.
+# Hi-MambaSR
