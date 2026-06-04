@@ -1,4 +1,3 @@
-# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -7,36 +6,37 @@ __pycache__/
 dist/
 build/
 *.egg
-
-# Virtual environments
 venv/
 .venv/
 env/
-
-# IDE
+.commandcode
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
-# Training artefacts (large files — do NOT commit)
-models/checkpoints/
+data/
 logs/
-wandb/
+lightning_logs/
 outputs/
 evaluation_results/
+wandb/
+multirun/
+weights/
+*.ckpt
+*.pth
+*.pt
+*.safetensors
 *.log
-
-# Data (too large for git)
-data/
-
-# OS
 .DS_Store
 Thumbs.db
-
-# Jupyter
 .ipynb_checkpoints/
-
-# Hydra outputs
-multirun/
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+*.pdf
+*.synctex.gz
+*.toc
