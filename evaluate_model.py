@@ -53,7 +53,7 @@ def save_results_to_csv(results: List[Dict], filename: str) -> None:
 
     df = pd.DataFrame(results)
     df.to_csv(new_filename, index=False)
-    print(f"Evaluation metrics successfully saved to: {new_filename}")
+    log.info(f"Evaluation metrics successfully saved to: {new_filename}")
 
 def log_visual_metrics_to_wandb(results: List[Dict], mode: str) -> None:
     """
@@ -89,12 +89,12 @@ def run_evaluation_suite(cfg, model, trainer: Trainer, test_loader, dataset_name
     posteriors = cfg.evaluation.posteriors if eval_mode in ["posterior", "all"] else [model.diffusion.posterior_type]
     steps = cfg.evaluation.steps if eval_mode in ["steps", "all"] else [model.diffusion.timesteps]
 
-    print(f"Starting Hi-MambaSR Evaluation Suite [Mode: {eval_mode}]")
+    log.info(f"Starting Hi-MambaSR Evaluation Suite [Mode: {eval_mode}]")
 
     for posterior in posteriors:
         model.diffusion.set_posterior_type(posterior)
         for step_count in steps:
-            print(f"Benchmarking Configuration: Posterior={posterior}, Steps={step_count}")
+            log.info(f"Benchmarking Configuration: Posterior={posterior}, Steps={step_count}")
             model.diffusion.set_timesteps(step_count)
             
             # Execute standard Lightning test loop
@@ -152,14 +152,14 @@ def main(cfg) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
     # Load Model with appropriate Hi-MambaSR architecture injection
-    print(f"Initializing Hi-MambaSR architecture on {device}")
+    log.info(f"Initializing Hi-MambaSR architecture on {device}")
     model = model_selection(cfg=cfg, device=device)
     benchmark_datasets = list(cfg.evaluation.get("benchmark_datasets", [cfg.dataset.name]))
     benchmark_scales = list(cfg.evaluation.get("benchmark_scales", [cfg.dataset.scale]))
 
     # Limit test data for faster evaluation
     # Load Weights (Supports both raw state_dicts and Lightning checkpoints)
-    print(f"Loading weights from: {cfg.model.load_model}")
+    log.info(f"Loading weights from: {cfg.model.load_model}")
     ckpt = torch.load(cfg.model.load_model, map_location=device)
     state_dict = ckpt['state_dict'] if 'state_dict' in ckpt else ckpt
     model.load_state_dict(state_dict, strict=False)
@@ -196,7 +196,7 @@ def main(cfg) -> None:
                     pin_memory=test_loader.pin_memory,
                 )
 
-            print(f"\n=== Evaluating dataset={dataset_name}, scale=x{scale} ===")
+            log.info(f"=== Evaluating dataset={dataset_name}, scale=x{scale} ===")
             all_results.extend(run_evaluation_suite(dataset_cfg, model, trainer, test_loader, dataset_name, scale))
 
     log_visual_metrics_to_wandb(all_results, cfg.evaluation.mode)

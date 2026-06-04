@@ -16,7 +16,6 @@ from diffusers.models.unets import UNet2DModel
 from mamba_ssm import Mamba2
 from typing import List, Union
 
-
 class RMSNorm(nn.Module):
     """Root Mean Square Normalization for stable State-Space Duality (SSD) training."""
     def __init__(self, dim: int, eps: float = 1e-6):
@@ -31,11 +30,10 @@ class RMSNorm(nn.Module):
         output = self._norm(x.float()).type_as(x)
         return output * self.weight
 
-
 class SwinBlock(nn.Module):
     """
     Hierarchical Windowed Transformer Block.
-    
+
     Designed to capture localized, high-frequency spatial dependencies via shifted window 
     self-attention (Swin). By integrating Flash Attention mechanisms and selective 
     gradient checkpointing, this module bounds computational complexity to O(N), 
@@ -47,13 +45,13 @@ class SwinBlock(nn.Module):
         self.num_heads = num_heads
         self.window_size = window_size
         self.shift_size = shift_size
-        
+
         self.norm1 = RMSNorm(dim)
         self.norm2 = RMSNorm(dim)
-        
+
         self.qkv = nn.Linear(dim, dim * 3)
         self.proj = nn.Linear(dim, dim)
-        
+
         self.mlp = nn.Sequential(
             nn.Linear(dim, dim * 4),
             nn.GELU(),
@@ -74,8 +72,7 @@ class SwinBlock(nn.Module):
 
         qkv = self.qkv(windows).reshape(-1, self.window_size * self.window_size, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
-        
-        # Memory Efficient Scaled Dot Product Attention (Flash Attention kernel)
+
         attn_out = F.scaled_dot_product_attention(q, k, v)
         attn_out = attn_out.transpose(1, 2).reshape(-1, self.window_size, self.window_size, C)
         attn_out = self.proj(attn_out)
@@ -85,7 +82,7 @@ class SwinBlock(nn.Module):
 
         if self.shift_size > 0:
             x = torch.roll(x, shifts=(actual_shift, actual_shift), dims=(1, 2))
-        
+
         return x[:, :H, :W, :].contiguous()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -98,16 +95,15 @@ class SwinBlock(nn.Module):
         pad_w = (self.window_size - W % self.window_size) % self.window_size
         if pad_h > 0 or pad_w > 0:
             x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
-        
+
         x = checkpoint(self._attention_block, x, H, W, use_reentrant=False)
 
         x = x.permute(0, 3, 1, 2) + shortcut 
-        
+
         res = x
         x = self.norm2(x.permute(0, 2, 3, 1))
         x = res + self.mlp(x).permute(0, 3, 1, 2)
         return x
-
 
 class ChannelAttention(nn.Module):
     """Squeeze-and-Excitation attention for adaptive feature map recalibration."""
@@ -127,16 +123,15 @@ class ChannelAttention(nn.Module):
         w = self.attention(x).view(B, C, 1, 1)
         return x * w
 
-
 class MultiDirectionalMamba2Scan(nn.Module):
     """
     Multi-Directional Selective State-Space (Mamba2) Scanning Mechanism.
-    
+
     This module addresses the inherent 1D sequential bias of traditional SSMs in 
     2D vision tasks. It introduces a comprehensive 6-directional scanning heuristic 
     (horizontal, vertical, and anti-diagonal continuous sweeps) to establish 
     robust, non-causal global receptive fields.
-    
+
     Key Contributions:
     1. Adaptive state dimensionality scaling inversely with feature map resolution.
     2. Continuous anti-diagonal tensor unrolling to preserve unbroken spatial adjacency.
@@ -148,18 +143,18 @@ class MultiDirectionalMamba2Scan(nn.Module):
         scale_factor: int = 4,
         d_state: int = 64,
         d_conv: int = 4,
-        expand: int = 2,  # Increased for better capacity
+        expand: int = 2,  
         chunk_size: int = 256,
-        scan_directions: int = 6,  # Added diagonal scans
+        scan_directions: int = 6,  
         use_diagonal: bool = True,
     ):
         super().__init__()
-        # Adaptive state dimension based on model capacity
+
         adaptive_d_state = min(d_state, dim // 2)
         headdim = min(64, dim)
         if dim % headdim != 0:
             headdim = dim
-            
+
         self.mamba2 = Mamba2(
             d_model=dim,
             d_state=adaptive_d_state,
@@ -172,53 +167,45 @@ class MultiDirectionalMamba2Scan(nn.Module):
         self.scale_modulator = nn.Parameter(torch.ones(1) * (1.0 / scale_factor))
         self.scan_directions = scan_directions
         self.use_diagonal = use_diagonal
-        
-        # Learnable direction weights for adaptive fusion
+
         self.direction_weights = nn.Parameter(torch.ones(scan_directions) / scan_directions)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
-        
-        # --- Enhanced 6-Directional Scanning for Complete 2D Coverage ---
+
         outputs = []
-        
-        # 1. Row-major forward (left→right, top→bottom)
+
         x_row_fwd = x.permute(0, 2, 3, 1).reshape(B, H * W, C)
         out_row_fwd = self.mamba2(x_row_fwd)
         outputs.append(out_row_fwd.view(B, H, W, C))
-        
-        # 2. Row-major backward (right→left, bottom→top)
+
         x_row_bwd = x_row_fwd.flip(dims=[1])
         out_row_bwd = self.mamba2(x_row_bwd).flip(dims=[1])
         outputs.append(out_row_bwd.view(B, H, W, C))
-        
-        # 3. Column-major forward (top→bottom, left→right)
+
         x_col_fwd = x.permute(0, 3, 2, 1).reshape(B, H * W, C)
         out_col_fwd = self.mamba2(x_col_fwd)
         outputs.append(out_col_fwd.view(B, W, H, C).permute(0, 2, 1, 3))
-        
-        # 4. Column-major backward (bottom→top, right→left)
+
         x_col_bwd = x_col_fwd.flip(dims=[1])
         out_col_bwd = self.mamba2(x_col_bwd).flip(dims=[1])
         outputs.append(out_col_bwd.view(B, W, H, C).permute(0, 2, 1, 3))
-        
+
         if self.use_diagonal and self.scan_directions >= 6:
-            # 5. Diagonal forward (top-left→bottom-right)
+
             x_diag = self._diagonal_scan(x, direction='forward')
             out_diag_fwd = self.mamba2(x_diag)
             outputs.append(self._diagonal_descan(out_diag_fwd, H, W, direction='forward'))
-            
-            # 6. Diagonal backward (bottom-right→top-left)
+
             x_diag_bwd = x_diag.flip(dims=[1])
             out_diag_bwd = self.mamba2(x_diag_bwd).flip(dims=[1])
             outputs.append(self._diagonal_descan(out_diag_bwd, H, W, direction='backward'))
-        
-        # Adaptive weighted fusion using learnable direction weights
+
         weights = F.softmax(self.direction_weights[:len(outputs)], dim=0)
         out = sum(w * o for w, o in zip(weights, outputs))
-        
+
         return out.permute(0, 3, 1, 2) * self.scale_modulator
-    
+
     def _diagonal_scan(self, x: torch.Tensor, direction: str = 'forward') -> torch.Tensor:
         """Convert 2D tensor to 1D sequence along anti-diagonal direction.
 
@@ -227,12 +214,12 @@ class MultiDirectionalMamba2Scan(nn.Module):
         Works for any (H, W) — square or non-square.
         """
         B, C, H, W = x.shape
-        # Build row and col index grids — shapes (H, W) each
-        rows = torch.arange(H, device=x.device).unsqueeze(1).expand(H, W)  # (H, W)
-        cols = torch.arange(W, device=x.device).unsqueeze(0).expand(H, W)  # (H, W)
-        diag_idx = rows + cols  # anti-diagonal index d = r+c, shape (H, W)
 
-        order = torch.argsort(diag_idx.flatten())  # sort by diagonal
+        rows = torch.arange(H, device=x.device).unsqueeze(1).expand(H, W)  
+        cols = torch.arange(W, device=x.device).unsqueeze(0).expand(H, W)  
+        diag_idx = rows + cols  
+
+        order = torch.argsort(diag_idx.flatten())  
         if direction != 'forward':
             order = order.flip(0)
 
@@ -252,18 +239,16 @@ class MultiDirectionalMamba2Scan(nn.Module):
         if direction != 'forward':
             order = order.flip(0)
 
-        # Inverse permutation: put each token back to its original position
         inverse_order = torch.zeros_like(order)
         inverse_order[order] = torch.arange(len(order), device=device)
 
         x_restored = x[:, inverse_order, :]
         return x_restored.view(B, H, W, C)
 
-
 class HiMambaBottleneck(nn.Module):
     """
     State-Space Bottleneck with Parallel Spatial Gating and Channel Recalibration.
-    
+
     Methodological Enhancements:
     - Employs Mamba2 State-Space Duality (SSD) for accelerated, memory-bound sequential modeling.
     - Integrates the 6-directional scanning module for exhaustive spatial coverage.
@@ -286,18 +271,23 @@ class HiMambaBottleneck(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shortcut = x
         x_norm = self.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-        
-        # Checkpoint the SSM block as it is the VRAM peak in the bottleneck
+
         global_feat = checkpoint(self.global_ssm, x_norm, use_reentrant=False)
         local_feat = torch.sigmoid(self.dwconv(x_norm)) * x_norm
-        
-        # Fuse global (Mamba2) + local (DWConv) features with channel attention
+
         fused = self.channel_attn(global_feat + local_feat)
-        
+
         return shortcut + self.res_scale * fused
 
-
 class HybridUNet(nn.Module):
+    """Multi-Scale Hybrid U-Net with Mamba2 SSM + Swin Transformer.
+
+    Architecture:
+    - L1/L2: Standard ResNet blocks (low-level features)
+    - L3: SwinBlock + HiMambaBottleneck (mid-frequency structure, d_state=96)
+    - L4: SwinBlock + HiMambaBottleneck (global patterns, full d_state)
+    - Mid: MambaBottleneck (deepest latent)
+    """
     def __init__(
         self,
         channels: List[int] = [64, 96, 128, 192],
@@ -309,18 +299,16 @@ class HybridUNet(nn.Module):
         mamba_kwargs: dict | None = None,
     ):
         super().__init__()
-        # Reduced deepest channel: [64,96,128,256] → [64,96,128,192]
-        # Mamba2's 2x larger state (64 vs 32) + 4-way scanning compensate
-        # All channels divisible by 32 (required by UNet2DModel GroupNorm)
+
         self.backbone = UNet2DModel(
             in_channels=8, out_channels=4,
             block_out_channels=channels,
-            layers_per_block=2,  # Reduced from 3 → 2 for VRAM savings (~15%)
-            add_attention=[False, False, True, True],  # Attention only at deep levels
+            layers_per_block=2,
+            add_attention=[False, False, True, True],
         )
-        # Hierarchical SwinBlock at deepest level only (VRAM-optimal)
         self.use_swin = use_swin
         self.use_mamba = use_mamba
+
         self.swin_l4_down = SwinBlock(dim=channels[3], window_size=swin_window_size, shift_size=swin_shift_size)
         self.swin_l4_up = SwinBlock(dim=channels[3], window_size=swin_window_size, shift_size=swin_shift_size)
         self.mamba_bottleneck = HiMambaBottleneck(
@@ -328,9 +316,24 @@ class HybridUNet(nn.Module):
             use_channel_attention=use_channel_attention,
             mamba_kwargs=mamba_kwargs,
         )
+
+        l3_mamba_kwargs = dict(mamba_kwargs or {})
+        l3_mamba_kwargs['d_state'] = max(32, l3_mamba_kwargs.get('d_state', 64) // 2)
+        self.swin_l3_down = SwinBlock(dim=channels[2], window_size=swin_window_size, shift_size=swin_shift_size)
+        self.swin_l3_up = SwinBlock(dim=channels[2], window_size=swin_window_size, shift_size=swin_shift_size)
+        self.mamba_l3_down = HiMambaBottleneck(
+            dim=channels[2],
+            use_channel_attention=use_channel_attention,
+            mamba_kwargs=l3_mamba_kwargs,
+        )
+        self.mamba_l3_up = HiMambaBottleneck(
+            dim=channels[2],
+            use_channel_attention=use_channel_attention,
+            mamba_kwargs=l3_mamba_kwargs,
+        )
+
         self._inject_custom_logic()
-        
-        # Enable backbone level checkpointing
+
         if hasattr(self.backbone, "enable_gradient_checkpointing"):
             self.backbone.enable_gradient_checkpointing()
 
@@ -364,20 +367,49 @@ class HybridUNet(nn.Module):
                 try: return super().__getattr__(name)
                 except AttributeError: return getattr(self.block, name)
 
+        class SwinMambaDownWrapper(nn.Module):
+            """L3 Down: Swin attention + Mamba SSM for mid-frequency features."""
+            def __init__(self, block, swin, mamba):
+                super().__init__()
+                self.block, self.swin, self.mamba = block, swin, mamba
+            def forward(self, hidden_states, temb=None, **kwargs):
+                out, res = self.block(hidden_states=hidden_states, temb=temb, **kwargs)
+                out = self.swin(out)
+                out = self.mamba(out)
+                return out, res
+            def __getattr__(self, name):
+                try: return super().__getattr__(name)
+                except AttributeError: return getattr(self.block, name)
+
+        class SwinMambaUpWrapper(nn.Module):
+            """L3 Up: Swin attention + Mamba SSM for mid-frequency reconstruction."""
+            def __init__(self, block, swin, mamba):
+                super().__init__()
+                self.block, self.swin, self.mamba = block, swin, mamba
+            def forward(self, hidden_states, res_hidden_states_tuple, temb=None, **kwargs):
+                out = self.block(hidden_states, res_hidden_states_tuple, temb, **kwargs)
+                out = self.swin(out)
+                out = self.mamba(out)
+                return out
+            def __getattr__(self, name):
+                try: return super().__getattr__(name)
+                except AttributeError: return getattr(self.block, name)
+
         if self.use_mamba:
             self.backbone.mid_block = MambaMidWrapper(self.backbone.mid_block, self.mamba_bottleneck)
-        
-        # Inject SwinBlocks at Level 4 (Deepest) only — single deep level is sufficient
-        # and saves ~200MB VRAM compared to dual-level injection
+
         if self.use_swin:
+
             self.backbone.down_blocks[3] = SwinBlockWrapper(self.backbone.down_blocks[3], self.swin_l4_down)
             self.backbone.up_blocks[0] = SwinUpBlockWrapper(self.backbone.up_blocks[0], self.swin_l4_up)
+
+            self.backbone.down_blocks[2] = SwinMambaDownWrapper(self.backbone.down_blocks[2], self.swin_l3_down, self.mamba_l3_down)
+            self.backbone.up_blocks[1] = SwinMambaUpWrapper(self.backbone.up_blocks[1], self.swin_l3_up, self.mamba_l3_up)
 
     def forward(self, lr_latent, x_t, t):
         if lr_latent.shape[-2:] != x_t.shape[-2:]:
             lr_latent = F.interpolate(lr_latent, size=x_t.shape[-2:], mode='bicubic', align_corners=False)
         return self.backbone(torch.cat([x_t, lr_latent], dim=1), timestep=t).sample
-
 
 class UNet(nn.Module):
     def __init__(self, cfg_unet: Union[List[int], object]):

@@ -27,11 +27,10 @@ from scripts.adaptive_finetune import AdaptiveFineTuneCallback
 
 log = logging.getLogger(__name__)
 
-
 class FaultTolerantWandbLogger(WandbLogger):
     """
     Experimental WandbLogger wrapper designed for robust long-range training.
-    
+
     Provides graceful recovery for BrokenPipeError and ConnectionError during 
     distributed logging. Prevents pipeline failure during network instability 
     by suppressing non-critical logging exceptions and implementing a 
@@ -39,7 +38,7 @@ class FaultTolerantWandbLogger(WandbLogger):
     """
 
     MAX_WARNINGS = 50
-    RECONNECT_INTERVAL = 1000  # Step-wise cooldown before reconnection attempt
+    RECONNECT_INTERVAL = 1000  
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -88,27 +87,26 @@ class FaultTolerantWandbLogger(WandbLogger):
         except (BrokenPipeError, ConnectionError, OSError) as e:
             log.warning(f"Hyperparameter logging failure: {e}")
 
-
 @hydra.main(version_base=None, config_path="conf", config_name="config_mamba")
 def main(cfg) -> None:
     """
     Main execution script for Hi-MambaSR.
     Handles lifecycle management for training, multi-step evaluation, and state-dict serialization.
     """
-    # Set global seed for research reproducibility
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
     seed_everything(cfg.get("seed", 42), workers=True)
-    
-    # Optimization for NVIDIA Ampere+ GPUs
+
     torch.set_float32_matmul_precision('medium')
-    
+
     final_model_path = model_path(cfg)
     config_dict = OmegaConf.to_container(cfg, resolve=True)
-    
-    # Initialize Research Logger (Fault-Tolerant WandB)
+
     log_version = final_model_path.split("/")[-1]
     csv_log_dir = os.path.join("logs", "csv_logs", log_version)
     os.makedirs(csv_log_dir, exist_ok=True)
-    
+
     logger = FaultTolerantWandbLogger(
         project=cfg.wandb.project,
         entity=cfg.wandb.entity,
@@ -119,41 +117,35 @@ def main(cfg) -> None:
     csv_logger = CSVLogger(save_dir="logs", name="csv_logs", version=log_version)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    
-    # Initialize Model and Data
+
     model = model_selection(cfg=cfg, device=device)
     train_loader, val_loader, test_loader = train_val_test_loader(cfg=cfg)
 
-    # Primary Checkpoint: Integrated Composite Score (Perception + Structure + Color)
     checkpoint_composite = ModelCheckpoint(
         monitor='val_CompositeScore',
         dirpath=cfg.checkpoint.dirpath,
         filename='Hi-MambaSR-{epoch:02d}-comp{val_CompositeScore:.4f}',
         save_top_k=cfg.checkpoint.save_top_k,
-        mode='min',  # Lower is better for the composite formula
+        mode='min',  
         save_last=True,
         auto_insert_metric_name=False,
-        save_weights_only=False  # Save full state for seamless research resumption
+        save_weights_only=False  
     )
 
     every_n_train_steps = cfg.trainer.get("every_n_train_steps", 2000)
 
-    # Periodic checkpoint: saves every N steps INDEPENDENTLY of validation.
-    # Prevents catastrophic loss when validation crashes (e.g. W&B broken pipe).
     periodic_checkpoint = ModelCheckpoint(
         dirpath=cfg.checkpoint.dirpath,
         filename="periodic-{epoch:02d}-{step}",
         every_n_train_steps=every_n_train_steps,
-        save_top_k=1,           # Only keep the single most recent periodic save
-        save_last=True,         # Always update last.ckpt
+        save_top_k=1,           
+        save_last=True,         
     )
 
     lr_monitor = LearningRateMonitor(logging_interval='step')
 
-    # Build callback list
     callbacks = [checkpoint_composite, periodic_checkpoint, lr_monitor]
 
-    # Adaptive Fine-Tuning: auto-triggers when validation metric plateaus
     ft_cfg = cfg.get('finetune', {})
     if ft_cfg.get('enabled', False):
         finetune_cb = AdaptiveFineTuneCallback(
@@ -164,12 +156,13 @@ def main(cfg) -> None:
             min_lr=ft_cfg.get('min_lr', 1e-6),
             max_triggers=ft_cfg.get('max_triggers', 3),
             adjust_loss_weights=ft_cfg.get('adjust_loss_weights', True),
-            # Composite formula weights
+            start_epoch=ft_cfg.get('start_epoch', 500),
+
             w_lpips=ft_cfg.get('w_lpips', 1.0),
             w_psnr=ft_cfg.get('w_psnr', 0.05),
             w_ssim=ft_cfg.get('w_ssim', 0.5),
             w_color=ft_cfg.get('w_color', 0.2),
-            # Fine-tuning boosters & decays
+
             color_boost=ft_cfg.get('color_boost', 1.25),
             edge_boost=ft_cfg.get('edge_boost', 1.15),
             fft_boost=ft_cfg.get('fft_boost', 1.15),
@@ -183,7 +176,6 @@ def main(cfg) -> None:
             f"max_triggers={ft_cfg.max_triggers}"
         )
 
-    # Initialize High-Performance Trainer
     trainer = Trainer(
         max_epochs=cfg.trainer.max_epochs,
         max_steps=cfg.trainer.max_steps,
@@ -196,40 +188,37 @@ def main(cfg) -> None:
         log_every_n_steps=cfg.trainer.log_every_n_steps,
         precision=cfg.trainer.precision,
         benchmark=cfg.trainer.get("benchmark", False),
-        deterministic=False  # deterministic=True is incompatible with Flash Attention & Mamba CUDA kernels
+        deterministic=False,  
+        enable_progress_bar=True,
     )
 
     ckpt_path = cfg.trainer.get("resume_from_checkpoint")
 
     if cfg.mode in ["train", "train-test"]:
-        # Phase 1: Training Loop
+
         trainer.fit(model, train_loader, val_loader, ckpt_path=ckpt_path)
-        
-        # Phase 2: Post-Train State Recovery
+
         best_ckpt_path = checkpoint_composite.best_model_path
         if not best_ckpt_path:
             best_ckpt_path = checkpoint_composite.last_model_path
 
         if best_ckpt_path:
             try:
-                print(f"Convergence reached. Loading weights from: {best_ckpt_path}")
-                
-                # Load the state dict manually to bypass __init__ compilation issues
+                log.info(f"Convergence reached. Loading weights from: {best_ckpt_path}")
+
                 checkpoint = torch.load(best_ckpt_path, map_location=device)
-                
-                # Use the existing model instance to load weights
+
                 model.load_state_dict(checkpoint['state_dict'])
-                
-                # Now save the clean state_dict
+
                 save_path = f"{final_model_path}_best.pth"
                 torch.save(model.state_dict(), save_path)
-                print(f"Research weights serialized to: {save_path}")
+                log.info(f"Research weights serialized to: {save_path}")
             except Exception as e:
                 log.error(f"Post-training state serialization failed: {e}. "
                           f"The checkpoint at '{best_ckpt_path}' is still valid.")
 
         if cfg.mode == "train-test" and best_ckpt_path:
-            print("Entering Evaluation Phase...")
+            log.info("Entering Evaluation Phase...")
             model = adjust_model_for_testing(cfg, model)
             trainer.test(model, test_loader)
 
@@ -237,39 +226,36 @@ def main(cfg) -> None:
         if cfg.model.load_model is None:
             raise EvaluateFreshInitializedModelException()
 
-        print(f"Loading Hi-MambaSR Weights: {cfg.model.load_model}")
+        log.info(f"Loading Hi-MambaSR Weights: {cfg.model.load_model}")
         ckpt = torch.load(cfg.model.load_model, map_location=device)
-        
-        # Support for both PL checkpoints and raw state_dicts
+
         state_dict = ckpt['state_dict'] if 'state_dict' in ckpt else ckpt
         model.load_state_dict(state_dict)
-        
+
         model = adjust_model_for_testing(cfg, model)
         trainer.test(model, test_loader)
 
     else:
         raise UnknownModeException()
 
-
 def adjust_model_for_testing(cfg, model):
     """
     Adjusts diffusion parameters (Timesteps/Posterior) for high-fidelity 
     inference benchmarks.
     """
-    # Identify models utilizing the Hi-MambaSR diffusion engine
+
     target_models = {"Hi-MambaSR", "SupResDiffGAN", "SupResDiffGAN_Hybrid"}
 
     if cfg.model.name in target_models:
         if cfg.diffusion.get("validation_timesteps"):
-            print(f"Setting Evaluation Timesteps: {cfg.diffusion.validation_timesteps}")
+            log.info(f"Setting Evaluation Timesteps: {cfg.diffusion.validation_timesteps}")
             model.diffusion.set_timesteps(cfg.diffusion.validation_timesteps)
 
         if cfg.diffusion.get("validation_posterior_type"):
-            print(f"Setting Evaluation Posterior: {cfg.diffusion.validation_posterior_type}")
+            log.info(f"Setting Evaluation Posterior: {cfg.diffusion.validation_posterior_type}")
             model.diffusion.set_posterior_type(cfg.diffusion.validation_posterior_type)
 
     return model
-
 
 if __name__ == "__main__":
     main()

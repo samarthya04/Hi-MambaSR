@@ -1,0 +1,368 @@
+\documentclass[11pt, a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[left=0.5in, right=0.5in, top=0.5in, bottom=0.5in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{hyperref}
+\usepackage{cleveref}
+\usepackage{float}
+\usepackage{microtype}
+\usepackage{titlesec}
+\usepackage{adjustbox}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,arrows.meta,positioning,calc,fit,backgrounds}
+
+% --- Standardised Architecture Colours ---
+\definecolor{cI}{HTML}{1565C0}
+\definecolor{cII}{HTML}{C62828}
+\definecolor{cIII}{HTML}{2E7D32}
+\definecolor{cIV}{HTML}{6A1B9A}
+\definecolor{cF}{HTML}{607D8B}
+\definecolor{cN}{HTML}{E65100}
+
+\hypersetup{colorlinks=true,linkcolor=cI,citecolor=cI,urlcolor=cI}
+
+% ============================================================
+%  NOVEL BADGE COMMAND  (pure-LaTeX — safe in headings,
+%  moving arguments, PDF bookmarks, and \texorpdfstring)
+%  Usage: \novel  — inline orange star badge.
+% ============================================================
+\newcommand{\novel}{%
+  \,{\fboxsep=2.2pt\colorbox{cN!88}{%
+    \textcolor{white}{\sffamily\bfseries\scriptsize NOVEL}%
+  }}\,%
+}
+
+% --- Unified TikZ Styles ---
+\tikzset{
+  base_nd/.style={rectangle, rounded corners=5pt, minimum width=13cm, minimum height=1.35cm,
+    text width=12.2cm, align=center, font=\large\sffamily, draw, line width=0.75pt},
+  inp_nd/.style={base_nd, fill=cI!8, draw=cI!60},
+  frz_nd/.style={base_nd, fill=gray!5, draw=cF!55, dashed, line width=0.9pt},
+  nov_nd/.style={base_nd, fill=cII!5, draw=cII!60, minimum height=3.4cm, line width=1.4pt},
+  los_nd/.style={base_nd, fill=cIV!6, draw=cIV!55},
+  opt_nd/.style={base_nd, fill=cIV!8, draw=cIV!65, minimum height=2.0cm},
+  skp_nd/.style={base_nd, fill=cIII!7, draw=cIII!55},
+  noi_nd/.style={base_nd, fill=cN!8, draw=cN!55},
+  std_arr/.style={-{Stealth[length=8pt, width=6.5pt]}, line width=1.1pt, color=gray!60!black},
+  plbl/.style={font=\sffamily\bfseries\normalsize, rounded corners=3pt, inner sep=5pt,
+    fill=white, draw=gray!40, line width=0.5pt},
+  resbox/.style={rectangle, rounded corners=4pt, minimum width=5.6cm, minimum height=1.25cm,
+    align=center, font=\large\sffamily, line width=0.6pt, fill=white, draw=cIV!40}
+}
+
+% --- Global Text Formatting ---
+\setlength{\parskip}{2.5pt plus 1pt}
+\setlength{\parindent}{1em}
+\setlength{\abovecaptionskip}{5pt}
+\setlength{\belowcaptionskip}{2pt}
+\setlength{\textfloatsep}{7pt plus 1pt}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+
+\titleformat{\section}{\normalsize\bfseries}{\thesection.}{0.4em}{}
+\titleformat{\subsection}{\small\bfseries}{\thesubsection}{0.4em}{}
+\titleformat{\subsubsection}{\small\bfseries\itshape}{\thesubsubsection}{0.4em}{}
+\titlespacing*{\section}{0pt}{8pt}{4pt}
+\titlespacing*{\subsection}{0pt}{6pt}{3pt}
+\titlespacing*{\subsubsection}{0pt}{4pt}{2pt}
+
+\captionsetup{font=small,labelfont=bf,skip=5pt}
+
+% ============================================================================
+\begin{document}
+\pagestyle{empty}
+
+% %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%  PAGE 1 — TRAINING PIPELINE
+% %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\begin{center}
+{\Large\bfseries Hi-MambaSR: Proposed Approach}\\[5pt]
+{\large\textit{Figure 1: Training Lifecycle Diagram}}
+\end{center}
+\vspace{4pt}
+
+\begin{figure}[H]
+\centering
+\adjustbox{max width=0.78\textwidth, max height=0.66\textheight, keepaspectratio}{%
+\begin{tikzpicture}
+\node[inp_nd] (in)
+  {\textbf{Input Imagery: LR + HR Training Pairs}\\[2pt]
+   $I_{LR},\; I_{HR} \in \mathbb{R}^{H \times W \times 3}$
+   \quad {\normalsize (Random H/V flip, 90$^\circ$ rot augmentation applied)}};
+
+\node[frz_nd, below=0.75cm of in] (enc)
+  {\textbf{Phase I: Variational Latent Mapping} \;\textit{(Frozen $\mathcal{E}_\phi$)}\\[2pt]
+   Project to 4-channel latent manifold via deterministic posterior mode $\mu_\phi$\\[1pt]
+   $z_{LR},\; z_0 \in \mathbb{R}^{B \times 4 \times \frac{H}{8} \times \frac{W}{8}}$
+   \qquad scaling factor $s = 0.18215$};
+
+\node[noi_nd, below=0.75cm of enc] (noi)
+  {\textbf{Phase I: Forward Diffusion (EDM Gaussian Corruption)}\\[2pt]
+   EDM Noise Schedule: $z_t = z_0 + \sigma_t\,\epsilon$\\[1pt]
+   Timestep $t \sim \mathcal{U}\{0,\, T{-}1\}$, \quad $T = 200$ \quad ($\sigma_{min}=0.002, \sigma_{max}=80$)};
+
+\node[nov_nd, below=0.75cm of noi] (unet)
+  {\textbf{Phase II: Hierarchical Swin-Mamba UNet Generator}\\[6pt]
+   {\normalsize $\rightarrow$ \textbf{SwinBlock} at encoder \& decoder (window\,$=\!8$, heads\,$=\!8$, FlashAttention)}\\[2pt]
+   {\normalsize $\rightarrow$ \textbf{HiMambaBottleneck} at L3 \& mid-block ($d_{state}\!=\!128$, 6-dir SSM + DWConv gate)}\\[2pt]
+   {\normalsize $\rightarrow$ \textbf{Adaptive Squeeze-and-Excitation (SE)} for local-global channel recalibration}\\[4pt]
+   {\normalsize Channels: $64 \rightarrow 128 \rightarrow 256 \rightarrow 512$
+    \quad|\quad In: $[z_t \| z_{LR}]$ (8-ch)
+    \quad|\quad Out: $\hat{z}_0$ (4-ch)}};
+
+\node[frz_nd, below=0.75cm of unet] (dec)
+  {\textbf{Phase III: Latent-to-Pixel Decoding} \;\textit{(Frozen $\mathcal{D}_\theta$)}\\[2pt]
+   Micro-batch sequential decoding in float32 precision (prevents NaN collapse)\\[1pt]
+   $\hat{I}_{SR} = \mathcal{D}_\theta(\hat{z}_0 \,/\, s)$};
+
+\node[skp_nd, below=0.75cm of dec] (sk)
+  {\textbf{Phase III: High-Frequency Residual Skip Connection}\\[2pt]
+   $I_{out} = \mathrm{clamp}\!\bigl(\hat{I}_{SR}
+    + \uparrow_{\!\mathrm{bicubic}}(I_{LR}),\; {-}1.0,\; 1.0\bigr)$};
+
+\node[los_nd, below=0.75cm of sk] (loss)
+  {\textbf{Phase IV: Composite Multi-Objective Training Loss}\\[3pt]
+   $\mathcal{L}_{G} = \mathcal{L}_{content}
+    + \alpha_p(\mathcal{L}_{LPIPS} + \mathcal{L}_{VGG}^{\,relu4\_4})
+    + \alpha_{fft}\,\mathcal{L}_{fft}
+    + \alpha_c\,\mathcal{L}_{color}
+    + \alpha_e\,\mathcal{L}_{edge}
+    + \alpha_r\,\mathcal{L}_{reg}
+    + \alpha_a\,\mathcal{L}_{adv}
+    + \beta\,\mathcal{L}_{nce}$};
+
+\node[opt_nd, below=0.75cm of loss] (opt)
+  {\textbf{Phase IV: Memory-Efficient Optimisation \& Adaptive Finetuning}\\[4pt]
+   {\normalsize \textbf{AdamW 8-bit} (INT8 moment buffers) \quad $\cdot$ \quad \textbf{CPU-Side EMA} $\lambda=0.9999$}\\[2pt]
+   {\normalsize \textbf{Grad Accum} $\times$12 (eff.\ batch\,$=\!24$) \;\;$\cdot$\;\;
+    \textbf{Dynamic Loss Weight Modulation}}};
+
+\draw[std_arr] (in) -- (enc);
+\draw[std_arr] (enc) -- (noi);
+\draw[std_arr] (noi) -- (unet);
+\draw[std_arr] (unet) -- (dec);
+\draw[std_arr] (dec) -- (sk);
+\draw[std_arr] (sk) -- (loss);
+\draw[std_arr] (loss) -- (opt);
+
+\node[plbl, fill=cI!10, text=cI]     at ([xshift=-1.5cm]enc.west) {\large\textbf{I}};
+\node[plbl, fill=cII!10, text=cII]   at ([xshift=-1.5cm]unet.west) {\large\textbf{II}};
+\node[plbl, fill=cIII!10, text=cIII] at ([xshift=-1.5cm]dec.west) {\large\textbf{III}};
+\node[plbl, fill=cIV!10, text=cIV]   at ([xshift=-1.5cm]loss.west) {\large\textbf{IV}};
+
+\node[fill=cN!88, text=white, font=\large\sffamily\bfseries, rounded corners=3pt, inner sep=6pt]
+      at ([xshift=1.5cm]unet.east) {\Large$\star$ NOVEL};
+
+% Discriminator annotation
+\node[rectangle, rounded corners=3pt, minimum width=4.4cm, minimum height=1.0cm,
+      fill=cIV!6, draw=cIV!50, dashed, line width=0.7pt,
+      font=\normalsize\sffamily, align=center]
+      (disc) at ([xshift=1.5cm]loss.east)
+      {\textbf{Dual-Path Discriminator}\\[-1pt]{\scriptsize Relativistic, R1 Penalty, every step}};
+\draw[-{Stealth[length=5pt, width=4pt]}, line width=0.7pt, color=cIV!50, dashed]
+      (loss.east) -- (disc.west);
+\end{tikzpicture}}
+\caption{\textbf{Hi-MambaSR Training Pipeline.} Phase~I encodes paired images into the frozen VAE latent manifold and corrupts the HR latent via an EDM scheduled forward diffusion. Phase~II processes the concatenated input $[z_t \| z_{LR}]$ through the hybrid Swin-Mamba UNet (the architectural novelty), featuring 6-directional SSM scans. Phase~III decodes the predicted latent sequentially and adds a bicubic residual skip. Phase~IV applies an adaptive composite loss (including FFT, perceptual, adversarial, and InfoNCE contrastive losses) and updates the generator using an 8-bit optimiser and an intelligent finetuning callback; a relativistic dual-path discriminator applies adversarial supervision with R1 regularisation.}
+\label{fig:train}
+\end{figure}
+
+\newpage
+
+% %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%  PAGE 2 — INFERENCE PIPELINE
+% %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\begin{center}
+{\Large\bfseries Hi-MambaSR: Proposed Approach}\\[5pt]
+{\large\textit{Figure 2: Inference Lifecycle Diagram}}
+\end{center}
+\vspace{4pt}
+
+\begin{figure}[H]
+\centering
+\adjustbox{max width=0.98\textwidth, keepaspectratio}{%
+\begin{tikzpicture}
+\node[inp_nd] (in)
+  {\textbf{Low-Resolution Input Image}\\[2pt]
+   $I_{LR} \in \mathbb{R}^{H \times W \times 3}$};
+
+\node[frz_nd, below=0.75cm of in] (enc)
+  {\textbf{Phase I: Latent Projection of LR Input} \;\textit{(Frozen $\mathcal{E}_\phi$)}\\[2pt]
+   Encode conditioning latent for channel-wise concatenation with noise\\[1pt]
+   $z_{LR} \in \mathbb{R}^{B \times 4 \times \frac{H}{8} \times \frac{W}{8}}$
+   \qquad $s = 0.18215$};
+
+\node[noi_nd, below=0.75cm of enc] (noi)
+  {\textbf{Phase I: Stochastic Initialisation}\\[2pt]
+   Draw random Gaussian noise $x_T \sim \mathcal{N}(0, \mathbf{I})$\\[1pt]
+   Matches target latent dimensions $(B, 4, H/8, W/8)$};
+
+\node[nov_nd, below=0.75cm of noi] (lp)
+  {\textbf{Phase II: Reverse Diffusion Refinement (DDIM Solver)}\\[6pt]
+   {\normalsize $\rightarrow$ \textbf{EMA Generator} ($\lambda\!=\!0.9999$) predicts clean latent $\hat{z}_0$ from $[x_t \| z_{LR}]$}\\[2pt]
+   {\normalsize $\rightarrow$ \textbf{Deterministic ODE}: iterate from $T\!=\!25 \rightarrow 0$ timesteps}\\[4pt]
+   $x_{t-1} = \sqrt{\bar{\alpha}_{t-1}}\;\hat{z}_0
+    + \sqrt{1-\bar{\alpha}_{t-1}}\;
+    \dfrac{x_t - \sqrt{\bar{\alpha}_t}\;\hat{z}_0}{\sqrt{1-\bar{\alpha}_t}}$};
+
+\node[frz_nd, below=0.75cm of lp] (dec)
+  {\textbf{Phase III: Pixel-Space Reconstruction} \;\textit{(Frozen $\mathcal{D}_\theta$)}\\[2pt]
+   Single-pass decoding in float32 precision (prevents NaN artefacts)\\[1pt]
+   $\hat{I}_{SR} = \mathcal{D}_\theta(\hat{z}_0 \,/\, s)$};
+
+\node[skp_nd, below=0.75cm of dec] (sk)
+  {\textbf{Phase III: High-Frequency Residual Skip Connection}\\[2pt]
+   Restore low-frequency scaffold via bicubic upsample fusion\\[1pt]
+   $I_{out} = \mathrm{clamp}\!\bigl(\hat{I}_{SR} + \uparrow_{\mathrm{bic}}(I_{LR}),\; {-}1, 1\bigr)$};
+
+\node[los_nd, below=0.75cm of sk] (out)
+  {\textbf{Phase III: Super-Resolved Output ($\times$4 Upscaled)}\\[2pt]
+   $I_{SR} \in \mathbb{R}^{4H \times 4W \times 3}$};
+
+\node[opt_nd, below=0.75cm of out] (ev)
+  {\textbf{Phase IV: Empirical Performance Evaluation}\\[4pt]
+   {\normalsize \textbf{Metrics}: PSNR (dB) $\uparrow$, \; SSIM $\uparrow$, \; LPIPS (AlexNet) $\downarrow$, \; $\Delta$Color $\downarrow$, \; HFEN $\downarrow$}\\[2pt]
+   {\normalsize \textbf{Augmentation}: Variance-Aware Geometric Self-Ensemble (TTA)}};
+
+\node[resbox, below left=0.7cm and 0.2cm of ev] (csv) {Metric CSV Reports};
+\node[resbox, below right=0.7cm and 0.2cm of ev] (vis) {Visual Comparison Grids};
+
+\draw[std_arr] (in) -- (enc);
+\draw[std_arr] (enc) -- (noi);
+\draw[std_arr] (noi) -- (lp);
+\draw[std_arr] (lp) -- (dec);
+\draw[std_arr] (dec) -- (sk);
+\draw[std_arr] (sk) -- (out);
+\draw[std_arr] (out) -- (ev);
+\draw[std_arr] (ev.south) -- ++(0,-0.2) -| (csv.north);
+\draw[std_arr] (ev.south) -- ++(0,-0.2) -| (vis.north);
+
+\node[plbl, fill=cI!10, text=cI]     at ([xshift=-1.5cm]enc.west) {\large\textbf{I}};
+\node[plbl, fill=cII!10, text=cII]   at ([xshift=-1.5cm]lp.west) {\large\textbf{II}};
+\node[plbl, fill=cIII!10, text=cIII] at ([xshift=-1.5cm]dec.west) {\large\textbf{III}};
+\node[plbl, fill=cIV!10, text=cIV]   at ([xshift=-1.5cm]ev.west) {\large\textbf{IV}};
+
+\node[fill=cN!88, text=white, font=\large\sffamily\bfseries, rounded corners=3pt, inner sep=6pt]
+      at ([xshift=1.5cm]lp.east) {\Large$\star$ NOVEL};
+\end{tikzpicture}}
+\caption{\textbf{Hi-MambaSR Inference Pipeline.} The LR image is encoded to a conditioning latent (Phase~I), pure noise $x_T$ is iteratively denoised over 25 deterministic DDIM steps by the EMA-weighted generator (Phase~II), decoded in a single float32 pass and combined with the bicubic LR skip (Phase~III). The $\times\!4$ output is evaluated comprehensively on PSNR, SSIM, LPIPS, Color Difference, and HFEN (Phase~IV).}
+\label{fig:infer}
+\end{figure}
+
+\newpage
+
+% %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%  PAGES 3–5 — METHODOLOGY TEXT
+% %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\begin{center}
+{\Large\bfseries Proposed Approach}\\[3pt]
+{\small Hi-MambaSR: Selective State-Space Refinement for Latent Diffusion}
+\end{center}
+\vspace{-15pt}
+\noindent\rule{\textwidth}{0.5pt}
+\vspace{-13pt}
+
+{\small\noindent
+Hi-MambaSR is a $4{\times}$ single-image super-resolution model operating within a conditional latent diffusion framework. To circumvent the quadratic complexity of pixel-space self-attention, the architecture decouples feature extraction: Swin Transformer blocks process localized, high-frequency textures, while a 6-directional Mamba state-space scan models global structural dependencies. The pipeline is constrained to a 6\,GB VRAM envelope and operates across four sequential phases: (I)~latent encoding, (II)~hybrid generation, (III)~pixel-space reconstruction, and (IV)~multi-objective optimization with adaptive finetuning.}
+\vspace{5pt}
+
+% ====================================================================
+\section{Proposed Methodology}
+% ====================================================================
+
+The $4{\times}$ upscaling process is conducted in the latent manifold of a pre-trained VAE. While early SR methods relied on deep CNNs like VDSR~\cite{kim2016} and EDSR~\cite{lim2017}, Hi-MambaSR adopts a generative approach via Latent Diffusion. Given a high-resolution target $I_{HR}\!\in\!\mathbb{R}^{H\times W\times 3}$ and a bicubically downsampled low-resolution input $I_{LR}\!\in\!\mathbb{R}^{H\times W\times 3}$, the model produces an output $I_{SR}\!\in\!\mathbb{R}^{4H\times 4W\times 3}$ via the stages detailed below (Figs.\,\ref{fig:train},~\ref{fig:infer}).
+
+% ====================================================================
+\subsection{Phase~I: Latent Encoding and Diffusion}
+\label{sec:p1}
+% ====================================================================
+
+The generative process utilizes a frozen AutoencoderKL $\mathcal{E}_\phi$ derived from Stable Diffusion~\cite{rombach2022}. To maintain a stationary reconstruction target and prevent stochastic variance during training, the deterministic posterior mode $\mu_\phi$ is extracted rather than sampling from the distribution. 
+
+The latent representations are defined as:
+\begin{equation}
+  z_0 = s\,\mu_\phi(I_{HR}),\qquad z_{LR}=s\,\mu_\phi(I_{LR})
+  \label{eq:enc}
+\end{equation}
+where $s\!=\!0.18215$ is the scaling factor. The VAE weights (${\approx}\,83$\,M parameters) remain frozen to eliminate backward-pass activations. The target latent $z_0$ is subsequently corrupted at timestep $t\!\sim\!\mathcal{U}\{0,T{-}1\}$ ($T\!=\!200$) via a forward diffusion process following the Karras EDM formulation~\cite{karras2022}:
+\begin{equation}
+  z_t = z_0 + \sigma_t\,\epsilon,\qquad\epsilon\sim\mathcal{N}(0,\mathbf{I})
+  \label{eq:fwd}
+\end{equation}
+This schedule distributes noise optimally for SR tasks, bounded between $\sigma_{min}\!=\!0.002$ and $\sigma_{max}\!=\!80$.
+
+% ====================================================================
+\subsection{Phase~II: Hierarchical Swin-Mamba UNet \novel} 
+\label{sec:p2}
+% ====================================================================
+
+The core denoiser is a Hybrid UNet2D characterized by progressive stage widths of $[64,128,256,512]$ and an input channel dimension of $c_{in}\!=\!8$ (derived from the concatenation $[z_t\|z_{LR}]$). To maximize pixel activation within the bottleneck~\cite{chen2023}, the architecture introduces two distinct attention mechanisms.
+
+\subsubsection{Shifted-Window Attention for Local Texture}
+Swin Transformer blocks~\cite{liang2021} are strategically isolated to the final encoder and initial decoder stages. Input feature maps are partitioned into $8\!\times\!8$ non-overlapping windows to facilitate 8-head FlashAttention~\cite{dao2022}. The grid undergoes a 4-pixel shift between consecutive blocks, and RMSNorm~\cite{zhang2019rms} replaces standard LayerNorm to stabilize variance in the deep sequential architecture.
+
+\subsubsection{Multi-Directional Mamba Bottleneck}
+To capture global structural semantics without the $\mathcal{O}(N^2)$ memory bottleneck of full self-attention, the \texttt{HiMambaBottleneck} incorporates selective state-space modeling~\cite{gu2023,guo2024}. The module consists of parallel branches: a multi-directional Mamba scan ($d_{\text{state}}\!=\!128$)~\cite{zhu2024} operating in six continuous directions (horizontal, vertical, and anti-diagonal configurations) to ensure unbroken spatial adjacency. Parallel local inductive biases from a $3{\times}3$ depthwise convolution gate are fused via an adaptive Squeeze-and-Excitation (SE) channel recalibration mechanism.
+
+% ====================================================================
+\subsection{Phase~III: Memory-Efficient Pixel Reconstruction}
+\label{sec:p3}
+% ====================================================================
+
+The predicted latent $\hat{z}_0$ is projected back to pixel space via the frozen VAE decoder: $\hat{I}_{SR}=\mathcal{D}_\theta(\hat{z}_0/s)$. To prevent out-of-memory (OOM) failures during high-resolution backpropagation, this decoding is executed sequentially via micro-batching. The output is computed in \texttt{float32} to prevent numerical instability and NaN artifacts. 
+
+To restore the low-frequency scaffold of the image, a bicubic skip connection is fused with the decoded output:
+\begin{equation}
+  I_{out}=\mathrm{clamp}\!\bigl(\hat{I}_{SR}+\!\uparrow_{\!\mathrm{bic}}\!(I_{LR}),\;{-1},1\bigr)
+  \label{eq:skip}
+\end{equation}
+Consequently, the UNet functions primarily as a high-frequency residual predictor.
+
+% ====================================================================
+\subsection{Phase~IV: Adaptive Multi-Objective Optimization}
+\label{sec:p4}
+% ====================================================================
+
+\subsubsection{Composite Loss Formulation}
+The generator is optimized via an extensive multi-objective loss function:
+\begin{equation}
+  \mathcal{L}_G = \mathcal{L}_{content}
+    +\alpha_p(\mathcal{L}_{LPIPS}+\mathcal{L}_{VGG}^{\,relu4\_4})
+    +\alpha_{fft}\mathcal{L}_{fft}
+    +\alpha_c\,\mathcal{L}_{color}
+    +\alpha_e\,\mathcal{L}_{edge}
+    +\alpha_r\,\mathcal{L}_{reg}
+    +\alpha_a\,\mathcal{L}_{adv}
+    +\beta\,\mathcal{L}_{nce}
+  \label{eq:loss}
+\end{equation}
+Perceptual fidelity is enforced via LPIPS~\cite{zhang2018} and a VGG-19 \texttt{relu4\_4} feature distance~\cite{johnson2016}. To prevent generator drift into degenerate modes, Latent Contrastive Regularization (InfoNCE) ($\mathcal{L}_{nce}$) encourages tight clustering around the ground-truth manifold. A Dual-Path Relativistic Discriminator~\cite{jolicoeur2019} applies adversarial supervision at multiple scales using dilated convolutions, stabilized by an R1 gradient penalty applied every 16 steps.
+
+\subsubsection{Hardware-Constrained Dynamics \& Adaptive Finetuning}
+To strictly adhere to a 6\,GB VRAM limit, the pipeline employs 8-bit AdamW quantization~\cite{dettmers2022} and a gradient accumulation strategy over 12 micro-batches (effective batch size of 24). The Exponential Moving Average (EMA) of the generator weights ($\lambda\!=\!0.9999$) is explicitly offloaded to CPU memory. 
+
+Crucially, an \texttt{AdaptiveFineTuneCallback} monitors training stability heuristically. By computing moving averages and analyzing loss trend derivatives, it dynamically modulates the weighting parameters ($\alpha_p, \alpha_a, \alpha_{fft}$, etc.) and applies hysteresis-aware learning rate adjustments to mitigate GAN oscillations, discriminator dominance, and catastrophic mode collapse mid-training. 
+
+Inference leverages a deterministic 25-step DDIM solver~\cite{song2021} complemented by variance-aware geometric self-ensemble (TTA) to refine texture predictions.
+
+% ====================================================================
+%  REFERENCES
+% ====================================================================
+\vspace{-3pt}
+{\small
+\bibliographystyle{ieeetr}
+\bibliography{references}
+}
+
+\end{document}
