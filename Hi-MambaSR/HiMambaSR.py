@@ -447,10 +447,10 @@ class HiMambaSR(pl.LightningModule):
     def _get_loss_warmup_factor(self) -> dict:
         """4-Phase Loss Curriculum for maximum convergence stability.
 
-        Phase 1 (Epoch 0-50):    Pure reconstruction — L1 + FFT only
-        Phase 2 (Epoch 51-200):  Ramp perceptual losses (LPIPS + VGG)
-        Phase 3 (Epoch 201-500): Activate adversarial + edge supervision
-        Phase 4 (Epoch 501+):    Full multi-loss with all weights at target
+        Phase 1 (Epoch 0-200):   Pure reconstruction — L1 + FFT only
+        Phase 2 (Epoch 200-600): Ramp perceptual losses (LPIPS + VGG)
+        Phase 3 (Epoch 600-800): Activate adversarial + edge supervision
+        Phase 4 (Epoch 800+):    Full multi-loss with all weights at target
 
         Returns dict of per-loss-group warmup factors in [0.0, 1.0].
         """
@@ -465,10 +465,10 @@ class HiMambaSR(pl.LightningModule):
             return 0.5 * (1.0 - float(torch.cos(torch.tensor(progress * 3.14159))))
 
         return {
-            'perceptual': _cosine_ramp(50, 200),   
-            'adversarial': _cosine_ramp(200, 500),  
-            'edge': _cosine_ramp(200, 500),          
-            'lat_reg': _cosine_ramp(50, 200),        
+            'perceptual': _cosine_ramp(200, 600),
+            'adversarial': _cosine_ramp(600, 800),
+            'edge': _cosine_ramp(600, 800),
+            'lat_reg': _cosine_ramp(100, 400),
         }
 
     def training_step(self, batch: dict, batch_idx: int):
@@ -482,7 +482,7 @@ class HiMambaSR(pl.LightningModule):
         if batch_idx == 0:
 
             epoch = self.current_epoch
-            phase = 1 if epoch <= 50 else (2 if epoch <= 200 else (3 if epoch <= 500 else 4))
+            phase = 1 if epoch <= 200 else (2 if epoch <= 600 else (3 if epoch <= 800 else 4))
             self.log("train/curriculum_phase", float(phase), on_step=True, prog_bar=False)
             self.log("train/warmup_perceptual", warmup['perceptual'], on_step=True, prog_bar=False)
             self.log("train/warmup_adversarial", warmup['adversarial'], on_step=True, prog_bar=False)
@@ -715,7 +715,7 @@ class HiMambaSR(pl.LightningModule):
         if hasattr(t_l_color, "item"): t_l_color = t_l_color.item()
         if hasattr(t_l_adv, "item"): t_l_adv = t_l_adv.item()
 
-        phase = 1 if self.current_epoch <= 50 else (2 if self.current_epoch <= 200 else (3 if self.current_epoch <= 500 else 4))
+        phase = 1 if self.current_epoch <= 200 else (2 if self.current_epoch <= 600 else (3 if self.current_epoch <= 800 else 4))
         print(f"\n[Epoch {self.current_epoch:03d} | Phase {phase}] G_Loss: {t_g_loss:.4f} | D_Loss: {t_d_loss:.4f} | L_color: {t_l_color:.4f} | L_adv: {t_l_adv:.4f} | LR_g: {current_lr_g:.2e}")
 
         self._epoch_end_cleanup()
