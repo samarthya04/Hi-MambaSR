@@ -1,0 +1,261 @@
+# Efficient Identity-Anchored Face Super-Resolution — Project Context
+
+> **Living document.** This is the single source of truth for the project.
+> Update it after every new finding, decision, or code change (see
+> [Update Protocol](#update-protocol) at the bottom). Keep it consistent with
+> the current approach — remove or clearly mark anything we've moved away from.
+
+- **Document version:** v0.1
+- **Last updated:** 2026-07-16
+- **Owner:** (project lead)
+- **Audience:** teammates / collaborators
+
+---
+
+## 1. One-line thesis
+
+> A **distillation-based, identity-anchored face super-resolution** method that
+> transfers the realism of a heavy diffusion teacher (**DiffBIR v2.1**) into a
+> **lightweight student trainable end-to-end on 6 GB of VRAM**, characterized
+> along the **quality-versus-training-budget frontier** on consumer hardware.
+
+The constraint (consumer 6 GB training) is the scientific question, not a
+limitation to apologize for. We do **not** headline "beat SOTA."
+
+---
+
+## 2. Goal and scope (be honest about this)
+
+- **Primary goal:** a rigorous, publishable paper.
+- **Venue realism:** A strong conference (CVPR/ICCV/ECCV) or a solid journal
+  (IEEE TIP / TCSVT / TMM), or a challenge track (NTIRE/AIM). **TPAMI is a
+  far-horizon stretch, not the target** — it rewards sweeping, theory-heavy
+  contributions, which this systems/empirical study is not.
+- **What makes reviewers *satisfied* (our actual optimization target):**
+  rigor, honest scoping, fair equal-compute baselines, ablations, and
+  reproducibility — **not** distance from prior work. Being far from all prior
+  work is a *risk* (no baselines, nothing to calibrate against), not safety.
+
+### Contribution claims we must be able to defend
+1. **Efficiency / trainability:** student reaches most of the teacher's
+   perceptual quality at a fraction of the *training* cost, trainable on 6 GB.
+2. **Identity fidelity:** outputs preserve subject identity better than a naive
+   distilled student, measured by a face-recognition embedding.
+3. **Frontier characterization:** a *curve* (quality vs training budget —
+   VRAM, GPU-hours, params, data), not a single number.
+
+---
+
+## 3. History — what was tried before, and why it struggled
+
+Two earlier codebases exist (uploaded as zips). Both are being **superseded**
+by the current approach, but their infrastructure is being **reused**.
+
+### 3.1 VisionWeaver (reimplementation of *SupResDiffGAN*)
+- A diffusion-GAN SR reimplementation.
+- Status: prior experience; not the base for the new pipeline.
+
+### 3.2 Hi-MambaSR (Mamba2 + Swin latent diffusion-GAN)
+- Custom **Mamba2 + Swin U-Net** denoiser inside a latent framework, plus a
+  dual-path relativistic PatchGAN discriminator.
+- **Symptoms reported:** training is very slow; even after days/weeks the
+  outputs are far from appealing; metrics unsatisfying.
+
+### 3.3 Root-cause diagnosis of Hi-MambaSR (confirmed by code review)
+- **No pretrained generative prior.** The VAE is a frozen pretrained
+  autoencoder (good), **but the denoiser/U-Net is trained from scratch.** The
+  only pretrained weights in the repo are the ResNet-50 in the discriminator.
+  A from-scratch generator on 6 GB cannot learn the full distribution of
+  realistic faces → **hard, low realism ceiling that more training won't move.**
+  *This is the primary reason results look bad.*
+- **Not really a diffusion model.** The generator predicts the clean latent in
+  one shot (`x_gen_0 = generator(lr_lat, x_t, t)` with a Charbonnier loss to the
+  GT latent); EMA validation even feeds zeros for the noised latent. It behaves
+  as a **regression net + GAN**, which trends toward smooth/unconvincing detail.
+- **Over-stacked, conflicting losses.** ~8 simultaneous terms (Charbonnier,
+  FFT mag+phase, regional LPIPS×5, VGG, Sobel edge, color L1, latent L1,
+  relativistic GAN, InfoNCE) under a 4-phase curriculum. Several pull toward
+  pixel-averaged blur, fighting the realism objective.
+- **Speed sink:** the pipeline **decodes the latent to full 256px every step**,
+  then runs LPIPS×5 + VGG + discriminator at full res. Latent diffusion is
+  supposed to stay in latent space during training.
+- **Wrong data for the goal:** trained on **DIV2K** (general natural images),
+  bicubic degradation — not faces, not blind/real-world degradation.
+- **No identity objective** — critical omission for faces.
+
+### 3.4 What we KEEP from Hi-MambaSR (genuinely good infra)
+Frozen VAE with slicing/tiling · bf16 mixed precision · 8-bit AdamW ·
+gradient accumulation (effective batch ~24) · EMA with CPU offload ·
+micro-batch decoding · R1 penalty · relativistic GAN option · resumable
+dataloader · fault-tolerant logging. The **Mamba2/Swin backbone is reused as
+the student**, not discarded.
+
+---
+
+## 4. Current approach (the plan we are executing)
+
+**Offline knowledge distillation** from a frozen heavy teacher into a light
+student, all student training on a single 6 GB laptop.
+
+### 4.1 Pipeline shape
+1. **Data:** CelebA-HQ, working at **512×512 HR, ×4** (so **128×128 LR**).
+2. **Degradation:** **Real-ESRGAN-style blind degradation** (regime A: noise,
+   blur, JPEG). Use a **fixed, documented degradation set** (reproducible;
+   fair across methods) rather than on-the-fly random degradation.
+3. **Teacher (offline, one-time):** run **DiffBIR v2.1** over the degraded LR
+   inputs and **cache its outputs to disk** (plus, cheaply, final latents).
+   The teacher **never** runs during student training and never trains.
+4. **Student (all iteration here):** the reused **Mamba2/Swin** model learns to
+   match the cached teacher targets. Trains on 6 GB.
+5. **Identity anchoring:** add a **face-recognition identity loss**
+   (ArcFace/AdaFace embedding cosine between decoded output and input) from
+   day one.
+6. **Losses (simplified vs old repo):** distillation/reconstruction in latent
+   space + identity + light *periodic* LPIPS (decode occasionally, not every
+   step). Drop FFT/edge/color/contrastive; GAN only if clearly needed, late.
+
+### 4.2 Teacher: DiffBIR v2.1 (committed 2026-07-16)
+- Two-stage: SwinIR degradation removal → **IRControlNet on frozen Stable
+  Diffusion 2.1** for texture synthesis. Used as a face-restoration backbone in
+  the NTIRE 2026 challenge.
+- **Why it fits us:** it's a *heavy, multi-step* teacher, so "compress an
+  expensive teacher into a 6 GB-trainable student" is a clean, defensible
+  distillation story (sidesteps "why not just use the one-step SOTA").
+- **Feasibility on 6 GB:** SD 2.1 @ 512 runs inference on ~4 GB; DiffBIR ships
+  **low-VRAM tiled sampling** (tiled stage-1, VAE encode/decode, diffusion).
+- **Caching settings:** **10 sampling steps, fp16, tiling on.** Do NOT cache at
+  50 steps.
+- **Caching cost (expectation):** ~1–1.5 s/image on H100 @ 10 steps; on a 6 GB
+  laptop GPU expect **tens of seconds/image**. 2k pilot ≈ overnight; 10k ≈ a
+  few days on one machine. **Split across both laptops to ~halve wall-clock**
+  (offline preprocessing, does not violate "train only on my laptop").
+- **Fallback teacher:** if the DiffBIR pass is intolerably slow, use **OSDFace**
+  (one-step → caches fast). Cost: weaker distillation narrative. Use only if
+  blocked.
+
+### 4.3 Data staging plan
+| Stage | Train images | Val | Purpose |
+|------|--------------|-----|---------|
+| Pilot | 2,000 | ~200 | Get the whole loop working; catch bugs cheaply. |
+| Development | 10,000 | 1,000 (fixed) | Stable metrics + all ablations. |
+| Scale-up | up to ~27,000 | 1,000 (fixed) | Only if 10k shows quality still climbing. |
+| **Held-out test** | **2,000–3,000** | — | Documented by index; **never touched** during dev. Paper numbers come from here. |
+
+- Distillation is **data-efficient** (dense teacher supervision), so we likely
+  do **not** need all 30k. Plot **quality vs training-set size** — that curve
+  feeds the frontier story.
+- **Resolution:** anchor **512×512 ×4** (teacher's native comfort zone;
+  outputting 256 would push the teacher off-distribution and lower the ceiling).
+
+---
+
+## 5. Landscape & positioning (who our neighbors and baselines are)
+
+**We must sit *near* these so they are baselines, and win on the training-budget
+frontier + identity axis they don't address.**
+
+- **DiffBIR** (ECCV 2024) — our **teacher**; SD 2.1 + IRControlNet, two-stage.
+- **StableSR** — time-aware encoder steering frozen SD (no layer copies).
+- **BFRffusion** — SD prior specialized for blind face restoration.
+- **OSDFace** (CVPR 2025) — **closest neighbor.** One-step diffusion *face*
+  restoration with a **facial identity loss** + GAN on a pretrained T2I prior;
+  SOTA on CelebA-Test; ~25% fewer params / ~23% faster than OSEDiff.
+  → A reviewer *will* cite this. **Use it as a baseline.**
+- **OSEDiff** — one-step diffusion for real-world SR (natural images).
+- **ControlMambaIR** (arXiv, Jun 2025) — Mamba as a ControlNet-style control
+  net for diffusion IR (derain/deblur/denoise); concludes Mamba is well-suited
+  as a diffusion control network. **Not SR, not faces** → a neighbor to
+  differentiate from, not to copy.
+- **Mamba-SR backbones:** MambaIR (ECCV 2024, first Mamba IR, beats SwinIR
+  ~0.45 dB), Hi-Mamba, DVMSR (distilled light Mamba SR), FSSM.
+
+### Our daylight (what none of them occupy)
+OSDFace/OSEDiff optimize **inference** cost and are **trained on datacenter
+GPUs**. **No one characterizes *training* cost / trainability on consumer 6 GB
+hardware.** Our axis = **quality per unit of training budget, via offline
+distillation, with identity anchoring, on 6 GB.** Novelty rests on the honest
+**frontier** + rigor, not on a brand-new mechanism.
+
+---
+
+## 6. Constraints (hard)
+
+- **Student training: 6 GB VRAM laptop only.** No cloud, no second machine for
+  training.
+- **Teacher pass: offline preprocessing**, may use the second laptop
+  (RTX 4050, 6 GB) in parallel — this is not "training."
+- **Storage:** main laptop 1 TB, second laptop 512 GB. **Storage is NOT the
+  bottleneck** — full 30k cache (teacher outputs + HR + LR + fp16 latents)
+  is well under ~50 GB @ 512px. Bottlenecks are the one-time teacher pass and
+  the student's per-epoch speed (both scale with #images, not disk).
+
+---
+
+## 7. Evaluation plan
+
+- **Primary (perceptual/realism):** LPIPS, FID, and no-reference IQA
+  (NIQE, MUSIQ, CLIPIQA, MANIQA).
+- **Identity:** face-recognition embedding cosine (ArcFace/AdaFace) — mirrors
+  the NTIRE face-restoration protocol (IQA + AdaFace identity check).
+- **Distortion (secondary, report but do not optimize):** PSNR, SSIM.
+- **Frontier:** quality vs {VRAM, GPU-hours, params, training-set size} curves.
+- **Fairness:** equal-compute / equal-budget comparisons; fixed degradation set;
+  documented test split. Consider a small **user study** for perceptual claims.
+- **Reproducibility rule (from old repo, keep it):** only report metrics
+  regenerable from a committed config + saved checkpoint; keep distortion and
+  perceptual claims separate.
+
+---
+
+## 8. Open decisions & next steps
+
+- [ ] **NEXT:** spec the offline caching pass and wire it into the existing data
+      loader (DiffBIR v2.1, 512, ×4 blind degradation, 10 steps, fp16, tiling).
+- [ ] Run the **2k pilot cache**; verify student learns from cache before scaling.
+- [ ] Decide exact distillation supervision (pixel output vs +latents vs
+      +features).
+- [ ] Finalize identity loss (ArcFace vs AdaFace) and its weight; characterize
+      the **identity ↔ realism trade-off** (can become a contribution).
+- [ ] Decide whether/when a light GAN term is needed.
+- [ ] Focused related-work sweep on **face-SR distillation** specifically,
+      to lock baselines & confirm daylight before writing.
+- [ ] Lock student architecture/size (reuse Hi-MambaSR backbone vs slim variant).
+
+---
+
+## 9. Risks & caveats (say these out loud)
+
+- **Ceiling = teacher.** Student quality can't exceed DiffBIR's own face outputs
+  on our blind regime. Validate teacher quality early.
+- **Identity vs realism tension.** Hard identity pressure can drag the student
+  back toward safe blur. Characterize the trade-off; don't hide it.
+- **Crowded neighborhood.** OSDFace/OSEDiff/ControlMambaIR are close. Novelty is
+  narrow and rides on the frontier framing + rigor. Position carefully.
+- **Novelty not yet certified.** A proper related-work sweep is still owed
+  before committing to writing.
+- **"Beat SOTA" is banned as a headline.** From 6 GB vs datacenter-trained
+  methods, that claim invites an instant equal-compute rejection.
+
+---
+
+## Update Protocol
+
+Keep this document current and internally consistent:
+
+1. **Bump `Document version`** (v0.1 → v0.2 …) and **`Last updated`** on any edit.
+2. **Add a changelog entry** below (date + one-line summary of what changed).
+3. When the approach changes, **edit the relevant section in place** — don't
+   leave stale guidance. Mark abandoned ideas as `~~struck through~~` with a
+   one-line reason if worth remembering.
+4. Record **new findings** in the most relevant section AND, if they change the
+   plan, in §8 (next steps) and §9 (risks).
+5. New code / repo change → note what it is, where it lives, and what it
+   supersedes.
+
+### Changelog
+- **2026-07-16 — v0.1** — Initial document. Committed **DiffBIR v2.1** as teacher.
+  Framing locked: distillation + identity-anchored, training-budget frontier on
+  6 GB. Diagnosis of Hi-MambaSR (no pretrained prior; regression+GAN not real
+  diffusion; over-stacked losses; decode-every-step slowness; DIV2K/bicubic;
+  no identity loss). Data plan: 512 ×4, staged 2k→10k→~27k, fixed test split.
+  Landscape/positioning captured (OSDFace closest neighbor).
