@@ -7,7 +7,7 @@
 
 - **Document version:** v0.1
 - **Last updated:** 2026-07-16
-- **Owner:** (project lead)
+- **Owner:** Samarthya
 - **Audience:** teammates / collaborators
 
 ---
