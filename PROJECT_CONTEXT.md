@@ -5,9 +5,9 @@
 > [Update Protocol](#update-protocol) at the bottom). Keep it consistent with
 > the current approach — remove or clearly mark anything we've moved away from.
 
-- **Document version:** v0.1
+- **Document version:** v0.2
 - **Last updated:** 2026-07-16
-- **Owner:** Samarthya
+- **Owner:** (project lead)
 - **Audience:** teammates / collaborators
 
 ---
@@ -123,15 +123,31 @@ student, all student training on a single 6 GB laptop.
   distillation story (sidesteps "why not just use the one-step SOTA").
 - **Feasibility on 6 GB:** SD 2.1 @ 512 runs inference on ~4 GB; DiffBIR ships
   **low-VRAM tiled sampling** (tiled stage-1, VAE encode/decode, diffusion).
+- **VAE compatibility (confirmed 2026-07-16):** our student's VAE
+  (`stabilityai/sd-vae-ft-mse`, from `model_config.get_vae`) is the same
+  SD-family autoencoder as DiffBIR's SD 2.1. **Teacher latents and student
+  latent space are compatible out of the box** — no VAE bridge needed.
+- **Repo:** `github.com/XPixelGroup/DiffBIR` (Apache-2.0). Install: conda
+  py3.10 + `pip install -r requirements.txt` (their default is torch 2.2.2).
+  **Weights auto-download** on first inference; face weights = `v1_face.pth`
+  (FFHQ) + IRControlNet `v2.1`.
+- **Low-VRAM must-dos:** use **`--captioner none`** (the default `llava`
+  captioner will not co-fit on 6 GB). Enable **tiled sampling** flags
+  (`--cleaner_tiled`, `--vae_encoder_tiled`, `--vae_decoder_tiled`,
+  `--cldm_tiled`) if OOM.
+- **Our caching config (for the ×4 face pass):** `--task face --upscale 4`
+  (face-specialized SwinIR-Face stage 1 + IRControlNet), `--version v2.1`,
+  `--cfg_scale 8`, `--noise_aug 0`. Verify upscale=4 behavior on the pilot.
 - **Caching settings:** **10 sampling steps, fp16, tiling on.** Do NOT cache at
   50 steps.
 - **Caching cost (expectation):** ~1–1.5 s/image on H100 @ 10 steps; on a 6 GB
   laptop GPU expect **tens of seconds/image**. 2k pilot ≈ overnight; 10k ≈ a
   few days on one machine. **Split across both laptops to ~halve wall-clock**
   (offline preprocessing, does not violate "train only on my laptop").
-- **Fallback teacher:** if the DiffBIR pass is intolerably slow, use **OSDFace**
-  (one-step → caches fast). Cost: weaker distillation narrative. Use only if
-  blocked.
+- **Fallback teachers:** (a) **HYPIR** (XPixel, Jul 2025) — reported to
+  outperform DiffBIR and be much faster; revisit as teacher if DiffBIR caching
+  is too slow or quality-limited. (b) **OSDFace** (one-step → caches fast);
+  cost: weaker distillation narrative. Use a fallback only if blocked.
 
 ### 4.3 Data staging plan
 | Stage | Train images | Val | Purpose |
@@ -148,6 +164,63 @@ student, all student training on a single 6 GB laptop.
   outputting 256 would push the teacher off-distribution and lower the ceiling).
 
 ---
+
+### 4.4 Refactor plan — keep / strip / add (against current repo)
+Principle: **refactor in place on a branch (`distill-face`); do not rewrite.**
+Keep the old from-scratch pipeline runnable — "distilled student vs. identical
+backbone trained from scratch (old Hi-MambaSR)" is a key paper ablation.
+
+- **Keep as-is:** frozen VAE + slicing/tiling · bf16 · 8-bit AdamW · grad
+  accumulation · EMA + CPU offload · `micro_batch_decode` · resumable loader ·
+  fault-tolerant logging · validation plotting.
+- **Keep, repurpose:** `modules/UNet.py` (Mamba2/Swin) → **student backbone**,
+  minus diffusion-timestep conditioning.
+- **Strip / gate behind a config flag (don't delete):** `modules/Diffusion.py`
+  sampling; GAN path (`Discriminator.py`, `DualPathDiscriminator.py`, R1);
+  the 8-loss stack (FFT, Sobel edge, color, InfoNCE, VGG). May reintroduce a
+  light GAN late.
+- **Add (new files):** blind-degradation module · offline teacher-caching
+  script · cached-triples dataset (replaces on-the-fly bicubic in
+  `data_loader.py`) · identity loss · slimmed distillation `training_step`
+  (edit `HiMambaSR.py`) · evaluation script (perceptual + identity + frontier).
+- **Edit for wiring:** `scripts/model_config.py` (`_initialize_model` builds
+  VAE + UNet — this is where the student gets instantiated in Phase 5),
+  `conf/config_mamba.yaml` (new `distill` config).
+
+### 4.5 Build order (phased; each phase has a "done" gate)
+1. **DiffBIR env** running on the 6 GB machine (tiled/fp16, `--captioner none`).
+   *Done:* restores one demo face @ 512 without OOM.
+2. **Blind degradation module** (Real-ESRGAN-style, seeded/fixed).
+   *Done:* identical LR regenerable from HR deterministically.
+3. **Offline caching (2k pilot):** HR → degrade → DiffBIR → save
+   {LR, teacher-SR, teacher-latent, HR}. *Done:* 2k cache on disk, spot-checked.
+4. **Cached-triples dataset.** *Done:* a batch loads with correct shapes/ranges.
+5. **Distillation `training_step`** (latent-match to teacher only, first).
+   *Done:* loss drops and decoded outputs track the teacher on the pilot.
+6. **Identity loss** (ArcFace/AdaFace). *Done:* identity metric improves without
+   collapsing to blur.
+7. **Evaluation + frontier logging.** *Done:* one results-table row on held-out.
+
+Only scale 2k → 10k after Phase 7 is healthy. Code is delivered **per phase**,
+matched to actual signatures — not all at once.
+
+### 4.6 Environment & platform notes
+- **OS:** if on Windows, use **WSL2 (Ubuntu)** or native Linux. `mamba-ssm` /
+  `causal-conv1d` (needed by the student) are very painful on native Windows;
+  the whole stack (xformers, DiffBIR) is smoother on Linux.
+- **⚠️ GPU-generation caveat (important):** the two laptops differ.
+  - **RTX 4050 Laptop (Ada, sm_89, 6 GB):** mature support; DiffBIR's default
+    torch 2.2.2 works; already ran the Mamba stack before. **Recommended for the
+    DiffBIR teacher-caching pass.**
+  - **RTX PRO 500 Blackwell Laptop (sm_120, 6 GB):** bleeding-edge; needs a
+    **newer CUDA 12.8+ / PyTorch 2.7+** build — torch 2.2.2 will likely fail
+    with "no kernel image available." Prebuilt wheels for `mamba-ssm` /
+    `causal-conv1d` / `xformers` may lag for sm_120; expect possible source
+    builds.
+  - Both are 6 GB, so either can train the student. **Plan:** run teacher
+    caching on the 4050 (proven stack); bring up the Blackwell machine on a
+    newer torch for student training when convenient. Using both personal
+    laptops is fine (no cloud); caching is offline preprocessing.
 
 ## 5. Landscape & positioning (who our neighbors and baselines are)
 
@@ -209,9 +282,12 @@ distillation, with identity anchoring, on 6 GB.** Novelty rests on the honest
 
 ## 8. Open decisions & next steps
 
-- [ ] **NEXT:** spec the offline caching pass and wire it into the existing data
-      loader (DiffBIR v2.1, 512, ×4 blind degradation, 10 steps, fp16, tiling).
-- [ ] Run the **2k pilot cache**; verify student learns from cache before scaling.
+- [ ] **ACTIVE — Phase 1:** get DiffBIR v2.1 running on 6 GB (tiled/fp16,
+      `--captioner none`); smoke-test one demo face. (See §4.5 for all phases.)
+- [ ] Phase 2: build the seeded blind-degradation module.
+- [ ] Phase 3: run the **2k pilot cache** (`--task face --upscale 4`).
+- [ ] Confirm student = **one-pass latent SR** mapper (proposed; pending
+      lead sign-off) vs. keeping a few-step formulation.
 - [ ] Decide exact distillation supervision (pixel output vs +latents vs
       +features).
 - [ ] Finalize identity loss (ArcFace vs AdaFace) and its weight; characterize
@@ -253,6 +329,15 @@ Keep this document current and internally consistent:
    supersedes.
 
 ### Changelog
+- **2026-07-16 — v0.2** — Reviewed full codebase (`model_config.py` etc.).
+  Confirmed **VAE = `sd-vae-ft-mse`, compatible with DiffBIR latents** (no VAE
+  bridge). Pulled DiffBIR setup: install via conda py3.10 + requirements
+  (torch 2.2.2), weights auto-download, **`--captioner none` + tiled flags** for
+  6 GB, our pass = `--task face --upscale 4 --version v2.1`. Added refactor
+  plan (§4.4 keep/strip/add), phased build order (§4.5), and environment notes
+  (§4.6) incl. **Blackwell (sm_120) needs newer CUDA/torch**; recommend caching
+  on the RTX 4050. Noted **HYPIR** as a faster/stronger fallback teacher.
+  Started **Phase 1**.
 - **2026-07-16 — v0.1** — Initial document. Committed **DiffBIR v2.1** as teacher.
   Framing locked: distillation + identity-anchored, training-budget frontier on
   6 GB. Diagnosis of Hi-MambaSR (no pretrained prior; regression+GAN not real
